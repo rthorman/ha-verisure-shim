@@ -182,6 +182,13 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.app.lock.release()
 
+    async def test_shared_alarm_request_waits_for_current_poll(self):
+        self.app = App(self.backend, CONFIG, shared=True)
+        self.app.lock.acquire()
+        asyncio.get_running_loop().call_later(0.02, self.app.lock.release)
+        self.assertEqual((await self.request("POST", "/v1/alarm/arm"))[0], 200)
+        self.backend.arm.assert_called_once_with()
+
     async def test_command_error_is_safe_and_does_not_trigger_retry(self):
         self.backend.arm.side_effect = CommandError(502, "arm_command_unconfirmed")
         self.assertEqual(
@@ -520,7 +527,7 @@ class SiteRouterTests(unittest.IsolatedAsyncioTestCase):
         loop.call_later(0.02, app.lock.release)
         with self.assertRaisesRegex(CommandError, "busy"):
             await app.single_flight(lambda: None, "/v1/alarm/arm")
-        self.assertEqual(await app.single_flight(lambda: 42, wait_for_read=True), 42)
+        self.assertEqual(await app.single_flight(lambda: 42, wait_when_busy=True), 42)
 
 
 if __name__ == "__main__":

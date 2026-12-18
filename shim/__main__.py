@@ -332,13 +332,13 @@ class App:
         job = self.backend.snapshot if snapshot else partial(self.backend.run, action)
         return await self.single_flight(
             job, path if method == "POST" else None,
-            wait_for_read=snapshot and self.shared,
+            wait_when_busy=self.shared and (snapshot or (method == "POST" and path == "/v1/alarm/arm")),
         )
 
-    async def single_flight(self, action, write_path=None, *, wait_for_read=False):
-        if wait_for_read:
-            # Two HA entries can poll in phase. Give a snapshot a bounded
-            # chance to acquire the account lock, while writes still fail fast.
+    async def single_flight(self, action, write_path=None, *, wait_when_busy=False):
+        if wait_when_busy:
+            # A status poll can briefly hold the shared account. Arming checks
+            # the live alarm state only after this lock is acquired.
             try:
                 async with asyncio.timeout(8):
                     while not self.lock.acquire(blocking=False):
