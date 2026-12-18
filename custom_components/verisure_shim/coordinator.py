@@ -116,11 +116,6 @@ class Coordinator(DataUpdateCoordinator[Data]):
         return both if control == "switch" else not both
 
     def control_block(self, alias, action, control=None):
-        if (
-            self.entry.state is not ConfigEntryState.LOADED
-            or getattr(self.entry, "runtime_data", None) is not self
-        ):
-            return "observation_required"
         if not self.policy_current:
             return "observation_required"
         if not self.control_granted(alias, action, control):
@@ -167,6 +162,11 @@ class Coordinator(DataUpdateCoordinator[Data]):
         async with self._lock:
             dispatched = False
             try:
+                if (
+                    self.entry.state is not ConfigEntryState.LOADED
+                    or getattr(self.entry, "runtime_data", None) is not self
+                ):
+                    raise ShimError("observation_required")
                 if reason := self.control_block(alias, action, control):
                     raise ShimError(reason)
                 caps = self.data.capabilities
