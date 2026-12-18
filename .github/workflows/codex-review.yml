@@ -24,6 +24,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Check review credentials
+        env:
+          REVIEW_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [[ -z "$REVIEW_KEY" ]]; then
+            echo '::error::Set the OPENAI_API_KEY repository secret in GitHub Settings → Secrets and variables → Actions.'
+            exit 1
+          fi
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
