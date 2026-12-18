@@ -133,6 +133,24 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("POST", "/v1/alarm/arm", headers=headers))[0], 404)
         self.backend.run.assert_not_called()
 
+    async def test_arm_with_request_pin_only_on_its_authorized_route(self):
+        prior_revision = self.app.policy_revision
+        self.app = App(self.backend, SimpleNamespace(**{
+            **vars(CONFIG), "arm_pin_from_request": True, "arm_pin": "",
+        }))
+        self.assertNotEqual(prior_revision, self.app.policy_revision)
+        _, caps = await self.request("GET", "/v1/capabilities")
+        self.assertTrue(caps["alarm"]["pin_required"])
+        headers = [AUTH, (b"if-match", f'"{self.app.policy_revision}"'.encode())]
+        pin = (b"x-verisure-arm-pin", b"1639")
+        for extra in ([], [pin, pin], [(pin[0], b"bad")]):
+            self.assertEqual(await self.request("POST", "/v1/alarm/arm", headers=headers + extra),
+                             (400, {"error": "arm_pin_required"}))
+        self.assertEqual((await self.request("POST", "/v1/plugs/example-plug/on", headers=headers + [pin]))[0], 400)
+        self.backend.run.assert_not_called()
+        self.assertEqual((await self.request("POST", "/v1/alarm/arm", headers=headers + [pin]))[0], 200)
+        self.backend.arm.assert_called_once_with("1639")
+
     async def test_write_requires_matching_policy_revision(self):
         for headers in ([AUTH], [AUTH, (b"if-match", b'"retired"')]):
             self.assertEqual(await self.request("POST", "/v1/alarm/arm", headers=headers),

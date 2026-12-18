@@ -38,7 +38,7 @@ class ControlButton(ShimEntity, ButtonEntity):
 async def async_setup_entry(hass, entry, async_add_entities):
     def desired(data):
         capabilities = data.capabilities
-        if capabilities.arm_mode is not None:
+        if capabilities.arm_mode is not None and not capabilities.arm_pin_required:
             yield (None, "arm"), lambda: ControlButton(entry, None, "arm")
         for alias, policy in capabilities.plugs.items():
             if policy.on != policy.off:

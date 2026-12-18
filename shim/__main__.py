@@ -59,6 +59,7 @@ class Config:
     arm_mode: str
     plugs: dict[str, PlugPolicy]
     allow_arm: bool = False
+    arm_pin_from_request: bool = False
     telemetry: bool = False
 
     @classmethod
@@ -70,12 +71,14 @@ class Config:
         settings = settings.copy()
         expected = set(cls.__dataclass_fields__)
         settings.setdefault("allow_arm", False)
+        settings.setdefault("arm_pin_from_request", False)
         settings.setdefault("telemetry", False)
         if set(settings) != expected:
             raise ValueError("configuration keys must match deploy/config.example.toml")
-        if any(type(settings[key]) is not bool for key in ("allow_arm", "telemetry")):
-            raise ValueError("allow_arm and telemetry must be true or false")
-        for key in expected - {"plugs", "port", "allow_arm", "telemetry"}:
+        flags = {"allow_arm", "arm_pin_from_request", "telemetry"}
+        if any(type(settings[key]) is not bool for key in flags):
+            raise ValueError("policy flags must be true or false")
+        for key in expected - flags - {"plugs", "port", "arm_pin"}:
             if not isinstance(settings[key], str) or not settings[key].strip():
                 raise ValueError(f"{key} must be a non-empty string")
         host = settings["host"]
@@ -92,7 +95,10 @@ class Config:
             raise ValueError("arm_mode must be home or away")
         if not IDENTIFIER.fullmatch(settings["installation"]):
             raise ValueError("installation must be the Verisure installation ID")
-        if not re.fullmatch(r"[0-9]{4,8}", settings["arm_pin"]):
+        if settings["arm_pin_from_request"]:
+            if not settings["allow_arm"] or settings["arm_pin"] != "":
+                raise ValueError("request PIN mode requires arming permission and no stored PIN")
+        elif not isinstance(settings["arm_pin"], str) or not re.fullmatch(r"[0-9]{4,8}", settings["arm_pin"]):
             raise ValueError("arm_pin must be a quoted numeric PIN")
         if not TOKEN.fullmatch(settings["token"]):
             raise ValueError("generate a token with 'python -m shim token'")
@@ -155,10 +161,11 @@ def load_sites(path):
     for alias, site in sites.items():
         if not ALIAS.fullmatch(alias) or not isinstance(site, dict) or common & site.keys():
             raise ValueError("each site needs a lowercase alias and installation-specific settings")
+        pin_default = "" if site.get("arm_pin_from_request") is True else "0000"
         result[alias] = Config.from_settings(
-            {**settings, "plugs": {}, "allow_arm": False, "arm_pin": "0000", **site}
+            {**settings, "plugs": {}, "allow_arm": False, "arm_pin": pin_default, **site}
         )
-        if result[alias].allow_arm and "arm_pin" not in site:
+        if result[alias].allow_arm and not result[alias].arm_pin_from_request and "arm_pin" not in site:
             raise ValueError("arming requires an explicit PIN for that site")
     for attribute in ("installation", "port", "token"):
         if len({getattr(site, attribute) for site in result.values()}) != len(result):
@@ -211,12 +218,16 @@ class App:
         self.site = site if site is not None else "default"
         self.shared = shared
         self.config = config
-        policy = json.dumps([
+        self.arm_pin_from_request = getattr(config, "arm_pin_from_request", False)
+        policy = [
             config.installation, config.allow_arm, config.arm_mode,
             sorted((alias, plug.device_id, plug.allow_on, plug.allow_off)
                    for alias, plug in config.plugs.items()),
-        ], separators=(",", ":")).encode()
-        self.policy_revision = hmac.new(self.authorization, policy, sha256).hexdigest()
+        ]
+        if self.arm_pin_from_request:
+            policy.append("arm_pin_from_request")
+        serialized = json.dumps(policy, separators=(",", ":")).encode()
+        self.policy_revision = hmac.new(self.authorization, serialized, sha256).hexdigest()
         self.routes = {("GET", "/v1/alarm"): backend.alarm}
         if config.allow_arm:
             self.routes["POST", "/v1/alarm/arm"] = backend.arm
@@ -236,6 +247,7 @@ class App:
             "alarm": {
                 "state_type": "arm_state",
                 "arm_mode": self.config.arm_mode if ("POST", "/v1/alarm/arm") in self.routes else None,
+                **({"pin_required": True} if self.arm_pin_from_request else {}),
             },
             "plugs": {
                 alias: {
@@ -310,6 +322,13 @@ class App:
             revisions = [value for name, value in scope["headers"] if name == b"if-match"]
             if revisions != [f'"{self.policy_revision}"'.encode("ascii")]:
                 raise CommandError(412, "policy_changed")
+        pins = [value for name, value in scope["headers"] if name == b"x-verisure-arm-pin"]
+        if method == "POST" and path == "/v1/alarm/arm" and self.arm_pin_from_request:
+            if len(pins) != 1 or not re.fullmatch(rb"[0-9]{4,8}", pins[0]):
+                raise CommandError(400, "arm_pin_required")
+            action = partial(action, pins[0].decode("ascii"))
+        elif pins:
+            raise CommandError(400, "request_must_have_no_parameters")
         job = self.backend.snapshot if snapshot else partial(self.backend.run, action)
         return await self.single_flight(
             job, path if method == "POST" else None,

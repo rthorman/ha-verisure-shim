@@ -314,7 +314,7 @@ class Verisure:
                 self._clear_pending(key)
             raise
 
-    def arm(self):
+    def arm(self, pin=None):
         target, result_key = ARM_TARGETS[self.config.arm_mode]
         state = self.alarm()["state"]
         self._reconcile("alarm")
@@ -332,7 +332,8 @@ class Verisure:
             else self.session.arm_home
         )
         response = self._submit(
-            "alarm", operation(self.config.arm_pin, self.config.installation, force_arm=False)
+            "alarm", operation(pin if pin is not None else self.config.arm_pin,
+                               self.config.installation, force_arm=False)
         )
         transaction = response.get(result_key)
         if not isinstance(transaction, str) or not transaction:

@@ -23,6 +23,7 @@ REASONS = {
     "unauthorized": "local_denied",
     "unknown_route": "local_denied",
     "policy_denied": "local_denied",
+    "arm_pin_required": "local_denied",
     "policy_changed": "local_denied",
     "awaiting_reconciliation": "unconfirmed",
     "provider_rejected": "provider_denied",
@@ -96,6 +97,7 @@ class Capabilities:
     arm_mode: str | None
     plugs: dict[str, Plug]
     revision: str | None = None
+    arm_pin_required: bool = False
 
     def allows(self, alias, action):
         if alias is None:
@@ -162,6 +164,8 @@ def parse_capabilities(data):
         or alarm.get("state_type") != "arm_state"
         or "arm_mode" not in alarm
         or alarm["arm_mode"] not in (None, "home", "away")
+        or type(alarm.get("pin_required", False)) is not bool
+        or (alarm.get("pin_required") and alarm["arm_mode"] is None)
         or not isinstance(plugs, dict)
     ):
         raise ShimError("protocol_mismatch")
@@ -179,7 +183,7 @@ def parse_capabilities(data):
     revision = data.get("policy_revision")
     if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)):
         raise ShimError("protocol_mismatch")
-    return Capabilities(alarm["arm_mode"], policies, revision)
+    return Capabilities(alarm["arm_mode"], policies, revision, alarm.get("pin_required", False))
 
 
 def _observation(data, alarm=False):
@@ -280,11 +284,13 @@ class ShimClient:
         self._token = token
         self._tls = tls
 
-    async def _request(self, method, path, *, revision=None):
+    async def _request(self, method, path, *, revision=None, pin=None):
         writing = method == "POST"
         headers = {"Authorization": f"Bearer {self._token}"}
         if revision is not None:
             headers["If-Match"] = f'"{revision}"'
+        if pin is not None:
+            headers["X-Verisure-Arm-Pin"] = pin
         try:
             async with self._session.request(
                 method,
@@ -340,13 +346,18 @@ class ShimClient:
     async def snapshot(self, capabilities):
         return parse_snapshot(await self._request("GET", "/v1/state"), capabilities)
 
-    async def command(self, capabilities, alias, action):
+    async def command(self, capabilities, alias, action, *, pin=None):
         if not capabilities.allows(alias, action):
             raise ShimError("policy_denied")
         path = "/v1/alarm/arm" if alias is None else f"/v1/plugs/{alias}/{action}"
         if capabilities.revision is None:
             raise ShimError("policy_changed")
-        payload = await self._request("POST", path, revision=capabilities.revision)
+        if alias is None and capabilities.arm_pin_required:
+            if not isinstance(pin, str) or not re.fullmatch(r"[0-9]{4,8}", pin):
+                raise ShimError("arm_pin_required")
+        elif pin is not None:
+            raise ShimError("policy_denied")
+        payload = await self._request("POST", path, revision=capabilities.revision, pin=pin)
         if alias is None:
             target = f"ARMED_{capabilities.arm_mode.upper()}"
             confirmed = payload.get("state") == target

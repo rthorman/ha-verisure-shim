@@ -107,7 +107,9 @@ class Coordinator(DataUpdateCoordinator[Data]):
         caps = self.data.capabilities
         if not caps.allows(alias, action):
             return False
-        if alias is None or control is None:
+        if alias is None:
+            return control != "button" or not caps.arm_pin_required
+        if control is None:
             return True
         both = caps.allows(alias, "on") and caps.allows(alias, "off")
         return both if control == "switch" else not both
@@ -155,7 +157,7 @@ class Coordinator(DataUpdateCoordinator[Data]):
         self.hass.bus.async_fire(EVENT, details, context=context)
         self.async_update_listeners()
 
-    async def run_command(self, alias, action, context=None, *, control=None):
+    async def run_command(self, alias, action, context=None, *, control=None, pin=None):
         async with self._lock:
             dispatched = False
             try:
@@ -163,7 +165,7 @@ class Coordinator(DataUpdateCoordinator[Data]):
                     raise ShimError(reason)
                 caps = self.data.capabilities
                 dispatched = True
-                confirmed = await self.client.command(caps, alias, action)
+                confirmed = await self.client.command(caps, alias, action, pin=pin)
             except asyncio.CancelledError:
                 if dispatched:
                     self._needs_observation.add(alias)

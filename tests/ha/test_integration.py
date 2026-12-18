@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from time import time
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
 import uvicorn
@@ -21,6 +21,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry
 
 from custom_components.verisure_shim.api import ShimClient, ShimError, tls_context
+from custom_components.verisure_shim.arm_view import ArmView
 from custom_components.verisure_shim.button import ControlButton
 from custom_components.verisure_shim.coordinator import EVENT
 from shim.__main__ import App, PlugPolicy
@@ -34,6 +35,35 @@ POLICIES = {
     "off-only": PlugPolicy("test-off", False, True),
     "read-only": PlugPolicy("test-read"),
 }
+
+
+class ArmViewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_admin_can_arm_only_an_enabled_entry_and_http_test_is_single_use(self):
+        class Request(dict):
+            secure = False
+            content_type = "application/json"
+            content_length = 14
+
+            async def json(self):
+                return {"pin": "1639"}
+
+        coordinator = Mock()
+        coordinator.data.capabilities = SimpleNamespace(arm_mode="away", arm_pin_required=True)
+        coordinator.run_command = AsyncMock()
+        hass = Mock()
+        hass.config_entries.async_get_entry.return_value = SimpleNamespace(
+            domain=DOMAIN, runtime_data=coordinator,
+        )
+        view = ArmView(hass, DOMAIN, ("allowed", time() + 60))
+        request = Request(hass_user=SimpleNamespace(is_admin=False, id="test"))
+        self.assertEqual((await view.post(request, "allowed")).status, 403)
+        request["hass_user"].is_admin = True
+        self.assertEqual((await view.post(request, "other")).status, 403)
+        coordinator.run_command.assert_not_called()
+        self.assertEqual((await view.post(request, "allowed")).status, 200)
+        coordinator.run_command.assert_awaited_once()
+        self.assertEqual(coordinator.run_command.await_args.kwargs, {"pin": "1639"})
+        self.assertEqual((await view.post(request, "allowed")).status, 403)
 
 
 class Backend:

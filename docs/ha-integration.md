@@ -48,6 +48,14 @@ an existing per-device approval baseline, keep it under
 `sites/<alias>/inventory-approved.json` for its original installation.
 The account session stays in the root of the configured state directory.
 
+For a per-request PIN on an Away installation, set `allow_arm = true`,
+`arm_mode = "away"`, and `arm_pin_from_request = true` in its site table.
+Omit `arm_pin` for that site. The optional `deploy/verisure-shim-arm.js` card
+sends the entered PIN through the HA integration's administrator-only arm
+endpoint. It clears the input on submission and does not store a default PIN
+or put it in an HA service call. Use a trusted HTTPS connection to Home
+Assistant. The integration does not expose a disarm action.
+
 ## Entity and failure behavior
 
 The alarm status is a sensor. An arm button exists only for a locally granted fixed mode. Read-only plugs are binary sensors. A one-way plug gets a binary sensor and its permitted button. Two directions get a switch and retain a separate read-only status sensor. The Control status sensor reports read-only authorization or the current reason an authorized action is blocked. Use that sensor for conditional dashboard controls and keep the status entity visible. Entity IDs remain stable across refreshes and permission changes. A previously created actuator can remain in the entity registry as unavailable after its grant is removed. Granted controls accept HA service calls during temporary blocks so the integration can report the failure. A switch shows unknown when its observation is stale or missing. Home Assistant checks permissions and readiness before contacting the shim, and the shim enforces its own policy before any provider write.
