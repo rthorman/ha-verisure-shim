@@ -22,5 +22,12 @@ is public.
    pull requests for both pip lock locations and the GitHub Actions pins.
 
 Review all dependency updates through a pull request. CI installs the Python
-locks with hash verification enabled. Keep provider credentials, alarm PINs,
-real device identifiers, and site configuration out of the repository.
+locks with hash verification enabled.
+
+## CI and live testing
+
+GitHub Actions tests use synthetic fixtures and local test servers. Run live
+Verisure checks through the shim on the operator's installation. Keep Verisure
+credentials and sessions, shim tokens, alarm PINs, and actual device and site
+data out of GitHub, including Actions secrets and artifacts. The Codex review
+workflow uses the separate `OPENAI_API_KEY` Actions secret.
