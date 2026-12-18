@@ -3,7 +3,6 @@
 import json
 import logging
 import os
-import re
 import tempfile
 import secrets
 from contextlib import contextmanager
@@ -20,7 +19,6 @@ from .state import save_json
 
 # The upstream client can log raw cloud replies. Keep them out of the service log.
 logging.getLogger("verisure").disabled = True
-LOG = logging.getLogger(__name__)
 DISARMED = "DISARMED"
 PLUG_COOLDOWN_SECONDS = 15
 ARM_TARGETS = {
@@ -106,12 +104,8 @@ class CloudSession(Session):
                 data=json.dumps([operation]),
                 timeout=timeout,
             )
-        except requests.RequestException as error:
-            if arming:
-                LOG.warning("Verisure arm submission did not receive an HTTP response (%s)", type(error).__name__)
+        except requests.RequestException:
             raise CommandError(502, "command_unconfirmed") from None
-        if arming and response.status_code != 200:
-            LOG.warning("Verisure arm submission returned HTTP %d", response.status_code)
         if response.status_code == 429:
             raise RateLimitError("Verisure throttled the command")
         if response.status_code in (401, 403):
@@ -121,8 +115,6 @@ class CloudSession(Session):
         try:
             reply = response.json()
         except ValueError:
-            if arming:
-                LOG.warning("Verisure arm submission returned malformed JSON")
             raise CommandError(502, "command_unconfirmed") from None
         envelope = reply[0] if isinstance(reply, list) and len(reply) == 1 else reply
         if arming and isinstance(envelope, dict) and isinstance(data := envelope.get("data"), dict):
@@ -135,22 +127,6 @@ class CloudSession(Session):
         try:
             return data_from(reply)
         except CommandError:
-            if arming:
-                errors = envelope.get("errors", []) if isinstance(envelope, dict) else []
-                message = " ".join(str(item.get("message", "")) for item in errors
-                                   if isinstance(item, dict)).lower() if isinstance(errors, list) else ""
-                if any(term in message for term in ("invalid pin", "wrong pin", "invalid code", "incorrect code",
-                                                    "pin is invalid", "code is invalid", "felaktig kod")):
-                    LOG.warning("Verisure arm response indicated a PIN rejection")
-                elif any(term in message for term in ("permission", "unauthorized", "forbidden", "access denied")):
-                    LOG.warning("Verisure arm response indicated a permissions rejection")
-                else:
-                    codes = set(re.findall(r"\b[A-Z]{2,12}_[0-9]{5}\b", message.upper()))
-                    pin = operation.get("variables", {}).get("code")
-                    if isinstance(pin, str) and pin:
-                        codes = {code for code in codes if pin not in code}
-                    LOG.warning("Verisure arm submission returned an unusable GraphQL response (codes: %s)",
-                                ", ".join(sorted(codes)[:3]) or "none")
             raise CommandError(502, "command_unconfirmed") from None
 
 

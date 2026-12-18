@@ -38,7 +38,7 @@ POLICIES = {
 
 
 class ArmViewTests(unittest.IsolatedAsyncioTestCase):
-    async def test_admin_can_arm_only_an_enabled_entry_and_http_test_is_single_use(self):
+    async def test_only_admins_using_https_can_arm_enabled_entry(self):
         class Request(dict):
             secure = False
             content_type = "application/json"
@@ -54,16 +54,21 @@ class ArmViewTests(unittest.IsolatedAsyncioTestCase):
         hass.config_entries.async_get_entry.return_value = SimpleNamespace(
             domain=DOMAIN, runtime_data=coordinator,
         )
-        view = ArmView(hass, DOMAIN, ("allowed", time() + 60))
+        view = ArmView(hass, DOMAIN)
         request = Request(hass_user=SimpleNamespace(is_admin=False, id="test"))
+        request.secure = True
         self.assertEqual((await view.post(request, "allowed")).status, 403)
         request["hass_user"].is_admin = True
-        self.assertEqual((await view.post(request, "other")).status, 403)
+        request.secure = False
+        self.assertEqual((await view.post(request, "allowed")).status, 403)
+        request.secure = True
+        coordinator.data.capabilities.arm_mode = None
+        self.assertEqual((await view.post(request, "allowed")).status, 403)
         coordinator.run_command.assert_not_called()
+        coordinator.data.capabilities.arm_mode = "away"
         self.assertEqual((await view.post(request, "allowed")).status, 200)
         coordinator.run_command.assert_awaited_once()
         self.assertEqual(coordinator.run_command.await_args.kwargs, {"pin": "1639"})
-        self.assertEqual((await view.post(request, "allowed")).status, 403)
 
 
 class Backend:

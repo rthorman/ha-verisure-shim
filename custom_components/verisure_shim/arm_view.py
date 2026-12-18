@@ -1,27 +1,12 @@
 """Accept a PIN for one arm request without putting it into HA service data."""
 
-import json
-from pathlib import Path
 import re
-from time import time
 
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.http.const import KEY_HASS_USER
 from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError
-
-
-def read_http_test(path):
-    try:
-        data = json.loads(Path(path).read_text())
-        entry = data["entry_id"]
-        expires = data["expires_at"]
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
-    if isinstance(entry, str) and type(expires) in (int, float):
-        return entry, expires
-    return None
 
 
 def reply(message, status):
@@ -34,18 +19,15 @@ class ArmView(HomeAssistantView):
     name = "api:verisure_shim:arm_away"
     requires_auth = True
 
-    def __init__(self, hass, domain, http_test):
+    def __init__(self, hass, domain):
         self.hass = hass
         self.domain = domain
-        self.http_test = http_test
 
     async def post(self, request, entry_id):
         user = request[KEY_HASS_USER]
         if not user.is_admin:
             return reply("Administrator access is required.", 403)
-        if not request.secure and (self.http_test is None
-                                   or self.http_test[0] != entry_id
-                                   or time() >= self.http_test[1]):
+        if not request.secure:
             return reply("Use HTTPS to enter the alarm PIN.", 403)
         entry = self.hass.config_entries.async_get_entry(entry_id)
         if entry is None or entry.domain != self.domain or not hasattr(entry, "runtime_data"):
@@ -67,6 +49,4 @@ class ArmView(HomeAssistantView):
             await coordinator.run_command(None, "arm", Context(user_id=user.id), pin=pin)
         except HomeAssistantError as error:
             return reply(str(error), 409)
-        if not request.secure:
-            self.http_test = None
         return reply("Away arming confirmed.", 200)

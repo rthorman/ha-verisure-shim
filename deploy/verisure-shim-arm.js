@@ -60,7 +60,7 @@ class VerisureShimArmCard extends HTMLElement {
     const disarmed = states[this.config.alarm]?.state === "disarmed";
     const ready = states[this.config.readiness]?.state === "ready";
     this.button.disabled = this.pin.disabled = Boolean(
-      this.pending || !this.hassInstance.user.is_admin || !disarmed || !ready,
+      location.protocol !== "https:" || this.pending || !this.hassInstance.user.is_admin || !disarmed || !ready,
     );
   }
 }
