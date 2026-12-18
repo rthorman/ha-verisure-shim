@@ -1,6 +1,7 @@
 {
   "domain": "verisure_shim",
   "name": "Verisure Shim",
+  "categories": ["security_safety.alarm_systems"],
   "codeowners": ["@rthorman"],
   "config_flow": true,
   "connectivity": ["network"],

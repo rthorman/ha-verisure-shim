@@ -6,15 +6,18 @@ grant individual actions without handing over the broader account permissions.
 The shim lets the operator set permissions per installation, device, and action.
 
 Give Home Assistant a token for **optional fixed-mode arming** and **explicitly selected
-smart plugs and directions**. The Verisure account, PIN, and session stay inside a separate KVM
-guest. The shim offers no endpoint for disarming, locks, or arbitrary cloud requests.
+smart plugs and directions**. The Verisure account credentials and trusted
+session stay on the separate shim host. Optional prompt-based arming sends a
+PIN for one request over HTTPS without saving it in Home Assistant. The shim
+offers no endpoint for disarming, controlling locks, or arbitrary cloud requests.
 
 ## Compatibility and verification
 
-Live testing covers one Swedish Verisure account and setup. That testing focused
-on status polling and authorized plug switching. Alarm arming and failure
-handling were exercised with simulated provider responses. Other countries,
-accounts, and device combinations have not been verified against live Verisure systems.
+Live testing covers one Swedish Verisure account and setup. In that setup, Home
+Assistant read status, switched explicitly authorized plugs, and confirmed one
+Away arm via the PIN prompt with an account that had the provider's arming
+permission. Other countries, account roles, device combinations, and arming
+modes have not been verified against live Verisure systems.
 
 The custom integration requires a separately installed Verisure Shim service.
 CI runs the integration tests on Home Assistant Core 2026.11.0 and 2026.12.2.

@@ -26,6 +26,7 @@ mkdir -- "$output"
 shim="verisure-shim-$version.tar.gz"
 integration="verisure-shim-ha-$version.zip"
 git archive --format=tar.gz --prefix="verisure-shim-$version/" "$commit" \
-    shim requirements.txt deploy docs README.md SECURITY.md > "$output/$shim"
-git archive --format=zip "$commit" custom_components/verisure_shim > "$output/$integration"
+    shim requirements.txt deploy docs README.md SECURITY.md LICENSE > "$output/$shim"
+git archive --format=zip "$commit" custom_components/verisure_shim LICENSE \
+    deploy/verisure-shim-arm.js > "$output/$integration"
 (cd -- "$output" && sha256sum "$shim" "$integration" > SHA256SUMS)
