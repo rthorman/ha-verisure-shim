@@ -338,6 +338,7 @@ class CloudTests(unittest.TestCase):
         with self.assertRaisesRegex(CommandError, "command_unconfirmed"):
             session.mutate_once({"operationName": "armAway"})
         request.assert_called_once()
+        self.assertEqual(request.call_args.kwargs["timeout"], (2, 12))
         self.assertFalse(request.call_args.args[0].trust_env)
         self.assertFalse(request.call_args.kwargs["allow_redirects"])
 

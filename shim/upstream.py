@@ -19,6 +19,7 @@ from .state import save_json
 
 # The upstream client can log raw cloud replies. Keep them out of the service log.
 logging.getLogger("verisure").disabled = True
+LOG = logging.getLogger(__name__)
 DISARMED = "DISARMED"
 PLUG_COOLDOWN_SECONDS = 15
 ARM_TARGETS = {
@@ -94,16 +95,22 @@ class CloudSession(Session):
         # vsure 2.10.2 retries requests on transport errors and 5xx. Keep its
         # failover for reads, but never resend an ambiguous mutation.
         url = self._base_urls[0] + "/graphql"
+        arming = operation.get("operationName") in ("armAway", "armHome")
+        timeout = (2, 12) if arming else self._request_timeout
         try:
             response = self._send(
                 "POST", url,
                 headers={"APPLICATION_ID": "PS_PYTHON", "Accept": "application/json"},
                 cookies=self._cookies,
                 data=json.dumps([operation]),
-                timeout=self._request_timeout,
+                timeout=timeout,
             )
-        except requests.RequestException:
+        except requests.RequestException as error:
+            if arming:
+                LOG.warning("Verisure arm submission did not receive an HTTP response (%s)", type(error).__name__)
             raise CommandError(502, "command_unconfirmed") from None
+        if arming and response.status_code != 200:
+            LOG.warning("Verisure arm submission returned HTTP %d", response.status_code)
         if response.status_code == 429:
             raise RateLimitError("Verisure throttled the command")
         if response.status_code in (401, 403):
@@ -113,12 +120,25 @@ class CloudSession(Session):
         try:
             reply = response.json()
         except ValueError:
+            if arming:
+                LOG.warning("Verisure arm submission returned malformed JSON")
             raise CommandError(502, "command_unconfirmed") from None
         # GraphQL errors can be emitted after a resolver has acted. An error
         # envelope alone does not establish that the write was rejected.
         try:
             return data_from(reply)
         except CommandError:
+            if arming:
+                envelope = reply[0] if isinstance(reply, list) and len(reply) == 1 else reply
+                errors = envelope.get("errors", []) if isinstance(envelope, dict) else []
+                message = " ".join(str(item.get("message", "")) for item in errors
+                                   if isinstance(item, dict)).lower() if isinstance(errors, list) else ""
+                if any(term in message for term in ("invalid pin", "wrong pin", "invalid code", "incorrect code")):
+                    LOG.warning("Verisure arm response indicated a PIN rejection")
+                elif any(term in message for term in ("permission", "unauthorized", "forbidden", "access denied")):
+                    LOG.warning("Verisure arm response indicated a permissions rejection")
+                else:
+                    LOG.warning("Verisure arm submission returned an unusable GraphQL response")
             raise CommandError(502, "command_unconfirmed") from None
 
 
@@ -339,7 +359,8 @@ class Verisure:
         if not isinstance(transaction, str) or not transaction:
             raise CommandError(502, "arm_command_unconfirmed")
 
-        for _ in range(5):
+        deadline = monotonic() + 18
+        while monotonic() < deadline:
             sleep(1)
             reply = self._confirm(self._read, self.session.poll_arm_state(
                 transaction, target, self.config.installation
@@ -355,6 +376,7 @@ class Verisure:
                 if self._confirm(self.alarm)["state"] == target:
                     self._clear_pending("alarm")
                     return {"state": target, "changed": True}
+                break
             elif isinstance(result, dict) and result.get("result") in ("DENIED", "REJECTED"):
                 self._clear_pending("alarm")
                 raise CommandError(403, "provider_rejected")
