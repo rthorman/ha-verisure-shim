@@ -1,0 +1,39 @@
+[Unit]
+Description=Restricted Verisure HTTPS service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=verisure-shim
+Group=verisure-shim
+WorkingDirectory=/opt/verisure-shim/current
+LogNamespace=verisure-shim
+ExecStart=/opt/verisure-shim/current/.venv/bin/python -B -m shim serve
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=65
+StateDirectory=verisure-shim
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+TasksMax=16
+MemoryHigh=80M
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

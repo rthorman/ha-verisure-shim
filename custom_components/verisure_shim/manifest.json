@@ -1,0 +1,12 @@
+{
+  "domain": "verisure_shim",
+  "name": "Verisure Shim",
+  "codeowners": ["@rthorman"],
+  "config_flow": true,
+  "connectivity": ["network"],
+  "documentation": "https://github.com/rthorman/ha-verisure-shim/blob/main/docs/ha-integration.md",
+  "integration_type": "hub",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/rthorman/ha-verisure-shim/issues",
+  "version": "0.2.0"
+}

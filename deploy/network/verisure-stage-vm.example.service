@@ -1,0 +1,13 @@
+[Unit]
+Description=Start the Verisure shim only after the staging bridge guard
+Requires=verisure-stage-bridge.service
+After=verisure-stage-bridge.service NetworkManager-wait-online.service virtqemud.service
+Wants=NetworkManager-wait-online.service virtqemud.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -ec 'if [ "$(LC_ALL=C /usr/bin/virsh domstate verisure-shim)" != running ]; then /usr/bin/virsh start verisure-shim; fi'
+
+[Install]
+WantedBy=multi-user.target

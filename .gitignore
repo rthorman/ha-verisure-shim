@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+.ruff_cache/
+*.pyc
+.env
+*.pem
+*.key
+*.pickle
+config.toml
+state/
+
+verisure-shim.curl

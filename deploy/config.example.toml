@@ -1,0 +1,20 @@
+# Install as /etc/verisure-shim/config.toml, readable only by the service user.
+host = "127.0.0.1"
+port = 8443
+certificate = "/etc/verisure-shim/tls.crt"
+private_key = "/etc/verisure-shim/tls.key"
+installation = "123456789"
+username = "verisure-user@example.invalid"
+password = "replace-locally"
+arm_pin = "0000"
+token = "replace-with-output-from-the-token-command"
+arm_mode = "away"
+allow_arm = false # Set true explicitly to grant this fixed arming operation.
+telemetry = false # Enable explicitly to send detector and camera metadata to HA.
+
+[plugs]
+# Use inventory and physically verify the load before granting a direction.
+# [plugs.example-plug]
+# device_id = "REPLACE_WITH_VERISURE_DEVICE_ID"
+# allow_on = true
+# allow_off = false

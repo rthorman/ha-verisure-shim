@@ -1,0 +1,16 @@
+# Optional second input boundary for the single-NIC shim VM. Replace all
+# example IPv4 addresses. IPv6 admin and service traffic are intentionally
+# blocked here. Apply equivalent policy at the upstream firewall.
+# Load via an include in the guest's single existing nftables configuration.
+# Keep the serial console available while validating the change.
+table inet verisure_shim {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iifname "lo" accept
+        ct state invalid drop
+        ct state established,related accept
+        meta nfproto ipv4 udp sport 67 udp dport 68 accept
+        ip saddr 192.0.2.10 tcp dport { 8443, 8444 } accept
+        ip saddr 198.51.100.10 tcp dport 22 accept
+    }
+}

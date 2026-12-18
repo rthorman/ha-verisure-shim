@@ -1,0 +1,10 @@
+# Copy to /config/verisure-shim.curl on Home Assistant and protect it like secrets.yaml.
+cacert = "/config/verisure-shim.crt"
+header = "Authorization: Bearer REPLACE_WITH_HA_TOKEN"
+header = "If-Match: \"REPLACE_WITH_REVIEWED_POLICY_REVISION\""
+proto = "=https"
+noproxy = "*"
+fail-with-body
+silent
+show-error
+max-time = 45
