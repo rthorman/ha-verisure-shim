@@ -343,6 +343,18 @@ class CloudTests(unittest.TestCase):
         self.assertFalse(request.call_args.kwargs["allow_redirects"])
 
     @patch("requests.Session.request", autospec=True)
+    def test_arm_transaction_survives_graphql_warnings(self, request):
+        request.return_value = Mock(status_code=200)
+        request.return_value.json.return_value = [{
+            "data": {"armStateArmAway": "transaction"},
+            "errors": [{"message": "warning"}],
+        }]
+        session = CloudSession("user", "password")
+        self.assertEqual(session.mutate_once({"operationName": "armAway"}),
+                         {"armStateArmAway": "transaction"})
+        request.assert_called_once()
+
+    @patch("requests.Session.request", autospec=True)
     def test_read_transport_uses_same_tls_and_redirect_policy(self, request):
         request.return_value = Mock(status_code=200, text='{"data": {}}')
         session = CloudSession("user", "password")

@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import tempfile
 import secrets
 from contextlib import contextmanager
@@ -123,22 +124,33 @@ class CloudSession(Session):
             if arming:
                 LOG.warning("Verisure arm submission returned malformed JSON")
             raise CommandError(502, "command_unconfirmed") from None
+        envelope = reply[0] if isinstance(reply, list) and len(reply) == 1 else reply
+        if arming and isinstance(envelope, dict) and isinstance(data := envelope.get("data"), dict):
+            key = "armStateArmAway" if operation["operationName"] == "armAway" else "armStateArmHome"
+            if isinstance(data.get(key), str) and data[key]:
+                # The transaction can be read back even if this response has warnings.
+                return data
         # GraphQL errors can be emitted after a resolver has acted. An error
         # envelope alone does not establish that the write was rejected.
         try:
             return data_from(reply)
         except CommandError:
             if arming:
-                envelope = reply[0] if isinstance(reply, list) and len(reply) == 1 else reply
                 errors = envelope.get("errors", []) if isinstance(envelope, dict) else []
                 message = " ".join(str(item.get("message", "")) for item in errors
                                    if isinstance(item, dict)).lower() if isinstance(errors, list) else ""
-                if any(term in message for term in ("invalid pin", "wrong pin", "invalid code", "incorrect code")):
+                if any(term in message for term in ("invalid pin", "wrong pin", "invalid code", "incorrect code",
+                                                    "pin is invalid", "code is invalid", "felaktig kod")):
                     LOG.warning("Verisure arm response indicated a PIN rejection")
                 elif any(term in message for term in ("permission", "unauthorized", "forbidden", "access denied")):
                     LOG.warning("Verisure arm response indicated a permissions rejection")
                 else:
-                    LOG.warning("Verisure arm submission returned an unusable GraphQL response")
+                    codes = set(re.findall(r"\b[A-Z]{2,12}_[0-9]{5}\b", message.upper()))
+                    pin = operation.get("variables", {}).get("code")
+                    if isinstance(pin, str) and pin:
+                        codes = {code for code in codes if pin not in code}
+                    LOG.warning("Verisure arm submission returned an unusable GraphQL response (codes: %s)",
+                                ", ".join(sorted(codes)[:3]) or "none")
             raise CommandError(502, "command_unconfirmed") from None
 
 
