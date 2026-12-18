@@ -1,26 +1,41 @@
 # Verisure Shim
 
+Start with **read-only access** to alarm status, sensors, and configured smart
+plugs. Connect Home Assistant to the shim with arming and both plug write
+directions disabled. See the [read-only setup](docs/home-assistant.md).
+
 I created Verisure Shim because I was concerned that Verisure's account roles
 were too broad for the access I wanted to give Home Assistant. I wanted to
 grant individual actions without handing over the broader account permissions.
 The shim lets the operator set permissions per installation, device, and action.
 
-Give Home Assistant a token for **optional fixed-mode arming** and **explicitly selected
-smart plugs and directions**. The Verisure account credentials and trusted
-session stay on the separate shim host. Optional prompt-based arming sends a
-PIN for one request over HTTPS without saving it in Home Assistant. The shim
-offers no endpoint for disarming, controlling locks, or arbitrary cloud requests.
+Arming and smart-plug changes are explicit opt-ins in the shim's configuration.
+Grant one fixed arming mode or selected on and off directions per plug only as
+needed. Optional prompt-based arming sends a PIN for one request over HTTPS
+without saving it in Home Assistant. The shim offers no endpoint for disarming,
+controlling locks, or arbitrary cloud requests.
 
 ## Compatibility and verification
 
-Live testing covers one Swedish Verisure account and setup. In that setup, Home
+Live write testing to date covers **one Swedish Verisure installation**. Home
 Assistant read status, switched explicitly authorized plugs, and confirmed one
-Away arm via the PIN prompt with an account that had the provider's arming
-permission. Other countries, account roles, device combinations, and arming
-modes have not been verified against live Verisure systems.
+Away arm via the PIN prompt with an account that had arming permission.
 
 The custom integration requires a separately installed Verisure Shim service.
 CI runs the integration tests on Home Assistant Core 2026.11.0 and 2026.12.2.
+
+## Backups and restore
+
+Keep all backups of shim configuration and state, including the Verisure
+credentials and session data, **local-only even when encrypted**. This rule
+also applies to backups and snapshots of the shim guest and its disks.
+
+Back up Home Assistant separately. In a shim-only setup, the Home Assistant
+configuration backup contains the scoped shim token. The Verisure credentials
+and session stay on the shim and in its local-only backups. Treat the scoped
+token as a credential even for read-only access. See the
+[backup boundaries](docs/deploy-g6.md#backup-boundaries) and
+[token replacement after a restore](docs/ha-integration.md#revoke-and-replace-a-shim-token-after-a-restore).
 
 ## How-to guides
 
