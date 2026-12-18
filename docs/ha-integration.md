@@ -1,19 +1,60 @@
 # Verisure Shim for Home Assistant
 
-Home Assistant uses the shim's own HTTPS API. The shim runs separately and keeps the Verisure credentials, PIN and trusted session. Install the shim first using the [guest deployment guide](deploy-g6.md). The HA integration neither installs nor upgrades the shim.
+Start with read-only access in Home Assistant. Leave arming and both smart-plug
+write directions disabled in the shim while verifying status. The shim runs
+separately and keeps the Verisure credentials, any stored PIN and the trusted
+session. Install the shim first and manage its upgrades separately from the
+Home Assistant integration. See the [guest deployment guide](deploy-g6.md).
 
-Live verification is limited to one Swedish Verisure account and setup. See the
-[compatibility notes](../README.md#compatibility-and-verification) for what was
-tested on that installation and what was exercised with simulated responses.
+Live write testing to date covers one Swedish Verisure installation. See the
+[compatibility notes](../README.md#compatibility-and-verification) for the
+live and simulated test coverage.
 
 ## Deploy and roll back
 
-1. Back up the HA configuration and the shim config and state. Treat both backups as secrets. Keep manual alarm controls available. Upgrade the shim first and preserve its existing config. Replace any wildcard bind with the reserved shim service address before upgrading. New sample configs start with `allow_arm = false`. Omitting that setting leaves arming disabled. To remove it, set `allow_arm = false` and restart the shim. Legacy plug mappings remain read-only.
+1. Make separate backups of Home Assistant and the shim. Keep the shim backup
+   local-only even when encrypted and protect the HA backup as a credential.
+   See [backup boundaries](deploy-g6.md#backup-boundaries). Keep manual alarm
+   controls available. Upgrade the shim first and preserve its existing config.
+   Replace any wildcard bind with the reserved shim service address before
+   upgrading. New sample configs start with `allow_arm = false`. That is also
+   the default when the setting is omitted. To revoke arming permission, set
+   `allow_arm = false` and restart the shim. Legacy plug mappings remain read-only.
 2. With the older HA REST or shell-command examples still installed, check their read-only status call. The v1 read routes remain compatible. Write calls require the reviewed policy revision in an If-Match header. Run the operator inventory review described below. Keep protected physical loads out of the granted policy.
 3. Install **Verisure Shim** from Marketplace using the [repository link](https://my.home-assistant.io/redirect/marketplace_repository/?owner=rthorman&repository=ha-verisure-shim&category=integration) once the release is available. For manual installation, copy `custom_components/verisure_shim` from the matching release into `/config/custom_components/verisure_shim` and restart HA. In **Settings → Devices & services → Add integration**, select **Verisure Shim**. Enter the bare HTTPS origin, for example `https://192.0.2.10:8443`, and the dedicated shim bearer token. With a trusted public certificate, leave the PEM field empty. With private trust, paste the private CA certificate or the exact self-signed server certificate. The URL host or IP must match the server certificate's subject alternative name. The TLS context verifies the chain, identity and expiry with either trust setup.
 4. Verify the HA status entities and inspect the controls before wiring them into automations. Use the existing authorized on-site test process for any real action. Disable duplicate legacy automations only after migration is verified. For rollback, disable the custom integration and restore the old examples against the shim. If reverting the shim as well, disable the custom integration first. Its discovery requires v1 capabilities and state. Keep the provider's independent manual alarm controls available.
 
-Keep the shim listener and firewall limited to the intended internal connection. Generate a new shim token locally with `python -m shim token`. Replace `token` in the private shim config and restart the shim to revoke the old token immediately at the service. In HA, reauthenticate or use **Reconfigure** to enter the replacement. Token rotation leaves the Verisure session alone. The HA config entry contains the scoped shim token. Restrict access to Home Assistant's configuration directory and its backups, and use trusted HTTPS for Home Assistant clients.
+Keep the shim listener and firewall limited to the intended internal connection.
+Use trusted HTTPS for Home Assistant clients.
+
+## Revoke and replace a shim token after a restore
+
+The Home Assistant configuration backup includes the scoped shim token from the
+integration's config entry. Treat it as a credential. If the restored entry
+holds a token that was already revoked, reconfigure it with the current token.
+If the token in the backup may have been exposed or needs to be retired, rotate
+it on the shim.
+
+1. Generate a fresh token in a private terminal on the shim guest. Keep the
+   resulting value private.
+
+   ```sh
+   cd /opt/verisure-shim/current
+   .venv/bin/python -m shim token
+   ```
+
+2. Edit the private `/etc/verisure-shim/config.toml` file. Replace the top-level
+   `token` in a single-site configuration or the affected site's `token` under
+   `[sites.<alias>]` in a multi-site configuration.
+3. Run `sudo systemctl restart verisure-shim` on the shim guest. The restarted
+   shim accepts the replacement token and rejects the old one.
+4. In Home Assistant, go to **Settings → Devices & services**, open the menu
+   for the affected **Verisure Shim** entry, and select **Reconfigure**. Keep
+   the same HTTPS origin and trust certificate, enter the replacement token,
+   and confirm that status updates. Update the token in any read-only YAML or
+   curl connection checks you still use.
+
+Token rotation leaves the enrolled Verisure session on the shim.
 
 ## Multiple installations on one account
 
@@ -38,9 +79,10 @@ allow_arm = false
 ```
 
 Generate each token separately with `python -m shim token`. Place any plug
-grants under `[sites.example-a.plugs.<alias>]` or the matching installation. When
-granting arming, set the installation's numeric `arm_pin` explicitly. Run
-`shim enroll` once for the shared Verisure account. Add an HA integration
+grants under `[sites.example-a.plugs.<alias>]` or the matching installation.
+Grant a plug direction by explicitly setting that direction to `true`. For
+stored-PIN arming, explicitly grant arming and set the site's numeric
+`arm_pin`. Run `shim enroll` once for the shared Verisure account. Add an HA integration
 entry per port with a distinct installation name, the corresponding token,
 and the shared certificate. The listener port selects the installation. Set `telemetry = true` explicitly under each site that should send detector and camera metadata to HA.
 Inventory CLI commands take the configured alias, for example `--site example-a`. If migrating
@@ -48,8 +90,10 @@ an existing per-device approval baseline, keep it under
 `sites/<alias>/inventory-approved.json` for its original installation.
 The account session stays in the root of the configured state directory.
 
+## Opt in to arming with a PIN prompt
+
 For a per-request PIN on an Away installation, set `allow_arm = true`,
-`arm_mode = "away"`, and `arm_pin_from_request = true` in its site table.
+`arm_mode = "away"`, and `arm_pin_from_request = true` for that installation.
 Omit `arm_pin` for that site. The optional `deploy/verisure-shim-arm.js` card
 sends the entered PIN through the HA integration's administrator-only arm
 endpoint. It clears the input on submission and does not store a default PIN
@@ -105,7 +149,7 @@ moving or renaming a site's state directory.
 The running shim shares its existing session and single-flight guard with a local Unix socket under its private state directory. Review from the shim VM as the service user:
 
 ```sh
-cd /opt/verisure-shim
+cd /opt/verisure-shim/current
 sudo -u verisure-shim .venv/bin/python -m shim inventory-review
 ```
 

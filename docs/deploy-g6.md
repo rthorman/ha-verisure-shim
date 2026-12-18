@@ -1,8 +1,9 @@
 # Deploy the shim on a Fedora KVM host
 
-Run the shim in a separate guest from Home Assistant. The authorization boundary
-assumes Fedora and its hypervisor are trusted. A compromise of Fedora can
-expose both guests.
+Run the shim in a separate guest from Home Assistant and start with read-only
+access. Arming and each smart-plug write direction require an explicit grant in
+the shim. The authorization boundary assumes Fedora and its hypervisor are
+trusted. A compromise of Fedora can expose both guests.
 
 ## Guest profile
 
@@ -85,3 +86,24 @@ For a temporary private bridge, start the shim VM only after its verified host
 firewall guard. Adapt the example staging VM unit to the local guard service,
 then disable direct libvirt autostart for the shim. This leaves the HA VM's normal
 boot configuration in place.
+
+## Backup boundaries
+
+Keep shim configuration and state backups on **local-only storage, even when
+encrypted**. This includes `/etc/verisure-shim/`, `/var/lib/verisure-shim/`, and
+any TLS private key stored at a custom path. The configuration contains the
+Verisure credentials and shim tokens. The state directory contains
+`session.json`. Exclude these files and any copies containing them, including
+VM snapshots and disk images, from cloud and off-site backup or sync jobs.
+
+Keep the Home Assistant backup separate. In a shim-only setup, the Home
+Assistant configuration backup contains the scoped shim token. Only the shim
+and its local backups hold the Verisure credentials and session data. Treat
+the token as a credential and restrict access to the Home Assistant backup.
+Older Home Assistant backups that still contain data from a direct Verisure
+integration follow the shim's local-only rule, even when encrypted.
+
+Before starting a restored shim, review the restored permission grants and
+replace any previously revoked tokens in the restored configuration. To revoke
+a token from a Home Assistant backup or reconnect a restored integration, follow
+the [token replacement procedure](ha-integration.md#revoke-and-replace-a-shim-token-after-a-restore).
