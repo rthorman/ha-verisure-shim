@@ -2,6 +2,7 @@ name: Test shim and Home Assistant client
 
 on: [push, pull_request]
 
+# CI uses synthetic fixtures and local test servers. Live testing stays on the installation.
 permissions:
   contents: read
 
