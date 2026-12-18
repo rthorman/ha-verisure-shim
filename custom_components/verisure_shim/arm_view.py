@@ -5,6 +5,7 @@ import re
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.http.const import KEY_HASS_USER
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError
 
@@ -30,7 +31,12 @@ class ArmView(HomeAssistantView):
         if not request.secure:
             return reply("Use HTTPS to enter the alarm PIN.", 403)
         entry = self.hass.config_entries.async_get_entry(entry_id)
-        if entry is None or entry.domain != self.domain or not hasattr(entry, "runtime_data"):
+        if (
+            entry is None
+            or entry.domain != self.domain
+            or entry.state is not ConfigEntryState.LOADED
+            or not hasattr(entry, "runtime_data")
+        ):
             return reply("Alarm unavailable.", 404)
         coordinator = entry.runtime_data
         data = coordinator.data

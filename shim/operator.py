@@ -3,12 +3,11 @@
 import asyncio
 import hashlib
 import json
-import os
-import tempfile
 from contextlib import asynccontextmanager
 from functools import partial
 from time import time
 
+from .state import save_json
 from .upstream import CommandError
 
 SOCKET = "inventory.sock"
@@ -83,19 +82,7 @@ class InventoryReview:
         if configured - rows.keys():
             return {"ok": False, "reason": "configured_devices_missing"}
         approved = {key: metadata[key] for key in sorted(configured)}
-        temp = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", dir=self.path.parent, delete=False
-            ) as file:
-                temp = file.name
-                json.dump(approved, file, indent=2)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temp, self.path)
-        finally:
-            if temp is not None and os.path.exists(temp):
-                os.unlink(temp)
+        save_json(self.path, approved)
         baseline.clear()
         baseline.update(approved)
         return {"ok": True, "approved": sorted(approved), "revision": digest}

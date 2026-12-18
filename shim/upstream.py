@@ -17,8 +17,11 @@ from verisure import AuthenticationError, Error, LoginError, RateLimitError, Ses
 
 from .state import save_json
 
-# The upstream client can log raw cloud replies. Keep them out of the service log.
-logging.getLogger("verisure").disabled = True
+# The SDK logs raw cloud replies from child loggers such as verisure.session.
+# Stop that whole namespace before it reaches the root handlers.
+_sdk_logger = logging.getLogger("verisure")
+_sdk_logger.addHandler(logging.NullHandler())
+_sdk_logger.propagate = False
 DISARMED = "DISARMED"
 PLUG_COOLDOWN_SECONDS = 15
 ARM_TARGETS = {

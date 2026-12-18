@@ -39,6 +39,8 @@ HTTPS endpoint can remain internal.
 Use the host's system libvirt instance with `virt-install`, `qemu-img` and
 x86-64 UEFI firmware available. Download the official Debian image and verify
 it with [Debian's signed cloud-image checksums](https://ftp5.gwdg.de/pub/linux/debian/debian-cloud-image/cloud/HEADER.html).
+For a temporary private bridge, start and verify the host firewall guard
+before provisioning the guest, because the provisioning helper starts it.
 Run this from a copy of the repo on Fedora. Supply a **new** disk path and your
 administrator's **public** SSH key.
 

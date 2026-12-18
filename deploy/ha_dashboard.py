@@ -125,7 +125,11 @@ def build():
     rows = registry("core.entity_registry", "entities")
     by_device = defaultdict(list)
     for row in rows:
-        if row.get("platform") == "verisure_shim" and row.get("device_id") and not row.get("disabled_by"):
+        if (
+            row.get("platform") == "verisure_shim"
+            and row.get("device_id")
+            and not (row.get("disabled_by") or row.get("hidden_by"))
+        ):
             by_device[row["device_id"]].append(row)
 
     room_cards = defaultdict(list)

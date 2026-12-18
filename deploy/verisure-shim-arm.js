@@ -15,11 +15,13 @@ class VerisureShimArmCard extends HTMLElement {
     this.pin.pattern = "[0-9]{4,8}";
     this.pin.maxLength = 8;
     this.pin.required = true;
+    this.pin.disabled = true;
     this.pin.style.cssText = "max-width:12rem;padding:8px;font-size:1rem";
     label.htmlFor = this.pin.id;
     this.button = document.createElement("button");
     this.button.type = "submit";
     this.button.textContent = "Arm Away";
+    this.button.disabled = true;
     this.button.style.cssText = "justify-self:start;padding:8px 14px";
     this.message = document.createElement("div");
     this.message.setAttribute("role", "status");

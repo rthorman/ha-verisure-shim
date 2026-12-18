@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from time import monotonic, time
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -115,6 +116,11 @@ class Coordinator(DataUpdateCoordinator[Data]):
         return both if control == "switch" else not both
 
     def control_block(self, alias, action, control=None):
+        if (
+            self.entry.state is not ConfigEntryState.LOADED
+            or getattr(self.entry, "runtime_data", None) is not self
+        ):
+            return "observation_required"
         if not self.policy_current:
             return "observation_required"
         if not self.control_granted(alias, action, control):

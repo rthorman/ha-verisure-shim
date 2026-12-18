@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import aiohttp
 import uvicorn
 from homeassistant import bootstrap, loader
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry
@@ -52,7 +53,7 @@ class ArmViewTests(unittest.IsolatedAsyncioTestCase):
         coordinator.run_command = AsyncMock()
         hass = Mock()
         hass.config_entries.async_get_entry.return_value = SimpleNamespace(
-            domain=DOMAIN, runtime_data=coordinator,
+            domain=DOMAIN, state=ConfigEntryState.LOADED, runtime_data=coordinator,
         )
         view = ArmView(hass, DOMAIN)
         request = Request(hass_user=SimpleNamespace(is_admin=False, id="test"))
@@ -62,6 +63,10 @@ class ArmViewTests(unittest.IsolatedAsyncioTestCase):
         request.secure = False
         self.assertEqual((await view.post(request, "allowed")).status, 403)
         request.secure = True
+        entry = hass.config_entries.async_get_entry.return_value
+        entry.state = ConfigEntryState.NOT_LOADED
+        self.assertEqual((await view.post(request, "allowed")).status, 404)
+        entry.state = ConfigEntryState.LOADED
         coordinator.data.capabilities.arm_mode = None
         self.assertEqual((await view.post(request, "allowed")).status, 403)
         coordinator.run_command.assert_not_called()
@@ -413,6 +418,15 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         await entry.runtime_data.async_refresh()
         self.assertEqual(find("button", "plug:new-approved:on"), new)
         self.assertNotEqual(hass.states.get(new).state, "unavailable")
+
+    async def test_unloaded_coordinator_cannot_send_a_command(self):
+        hass, entry = await self.load_ha()
+        coordinator = entry.runtime_data
+        self.assertIsNone(coordinator.control_block("both", "on", control="switch"))
+        self.assertTrue(await hass.config_entries.async_unload(entry.entry_id))
+        with self.assertRaisesRegex(HomeAssistantError, "current observation"):
+            await coordinator.run_command("both", "on", control="switch")
+        self.assertEqual(self.backend.writes, [])
 
     async def test_plug_cooldown_does_not_block_status_or_other_controls(self):
         hass, entry = await self.load_ha()

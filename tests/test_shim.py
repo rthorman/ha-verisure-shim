@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import tempfile
 import unittest
 from pathlib import Path
@@ -209,6 +210,12 @@ class CloudTests(unittest.TestCase):
         self.backend.approved.update({name: {"kind": "Device", "location": None, "hazardous": False}
                                       for name in ("plug-1", "plug-2")})
 
+    def test_upstream_sdk_logs_do_not_reach_service_handlers(self):
+        with self.assertLogs(level="DEBUG") as records:
+            logging.getLogger("shim").info("Safe command result")
+            logging.getLogger("verisure.session").warning("Synthetic private upstream response")
+        self.assertEqual(records.output, ["INFO:shim:Safe command result"])
+
     def test_refuses_to_change_alarm_modes_or_act_on_unknown_state(self):
         for state, status in (("ARMED_HOME", 409), ("TRIGGERED", 502), (None, 502)):
             self.session.request.return_value = installation(
@@ -405,6 +412,18 @@ class FilesystemTests(unittest.TestCase):
             path = Path(directory) / "config.toml"
             path.touch(mode=0o644)
             with self.assertRaisesRegex(ValueError, "private regular file"):
+                Config.load(path)
+
+    def test_enabling_stored_pin_arming_requires_an_explicit_pin(self):
+        example = Path(__file__).resolve().parents[1] / "deploy/config.example.toml"
+        config = example.read_text().replace("replace-with-output-from-the-token-command", "a" * 43)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            path.touch(mode=0o600)
+            path.write_text(config)
+            self.assertFalse(Config.load(path).allow_arm)
+            path.write_text(config.replace("allow_arm = false", "allow_arm = true"))
+            with self.assertRaisesRegex(ValueError, "quoted numeric PIN"):
                 Config.load(path)
 
     def test_config_preserves_legacy_status_and_requires_explicit_write_direction(self):

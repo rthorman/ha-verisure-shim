@@ -5,14 +5,3 @@ shell_command:
     curl -q --config /config/verisure-shim.curl
     https://192.0.2.10:8443/v1/alarm
 
-  verisure_arm: >-
-    curl -q --config /config/verisure-shim.curl
-    --request POST https://192.0.2.10:8443/v1/alarm/arm
-
-  verisure_example_plug_on: >-
-    curl -q --config /config/verisure-shim.curl
-    --request POST https://192.0.2.10:8443/v1/plugs/example-plug/on
-
-  verisure_example_plug_off: >-
-    curl -q --config /config/verisure-shim.curl
-    --request POST https://192.0.2.10:8443/v1/plugs/example-plug/off

@@ -71,6 +71,7 @@ class Config:
         settings = settings.copy()
         expected = set(cls.__dataclass_fields__)
         settings.setdefault("allow_arm", False)
+        settings.setdefault("arm_pin", "")
         settings.setdefault("arm_pin_from_request", False)
         settings.setdefault("telemetry", False)
         if set(settings) != expected:
@@ -95,10 +96,12 @@ class Config:
             raise ValueError("arm_mode must be home or away")
         if not IDENTIFIER.fullmatch(settings["installation"]):
             raise ValueError("installation must be the Verisure installation ID")
+        if not isinstance(settings["arm_pin"], str):
+            raise ValueError("arm_pin must be a quoted string")
         if settings["arm_pin_from_request"]:
             if not settings["allow_arm"] or settings["arm_pin"] != "":
                 raise ValueError("request PIN mode requires arming permission and no stored PIN")
-        elif not isinstance(settings["arm_pin"], str) or not re.fullmatch(r"[0-9]{4,8}", settings["arm_pin"]):
+        elif (settings["allow_arm"] or settings["arm_pin"]) and not re.fullmatch(r"[0-9]{4,8}", settings["arm_pin"]):
             raise ValueError("arm_pin must be a quoted numeric PIN")
         if not TOKEN.fullmatch(settings["token"]):
             raise ValueError("generate a token with 'python -m shim token'")
@@ -161,12 +164,9 @@ def load_sites(path):
     for alias, site in sites.items():
         if not ALIAS.fullmatch(alias) or not isinstance(site, dict) or common & site.keys():
             raise ValueError("each site needs a lowercase alias and installation-specific settings")
-        pin_default = "" if site.get("arm_pin_from_request") is True else "0000"
         result[alias] = Config.from_settings(
-            {**settings, "plugs": {}, "allow_arm": False, "arm_pin": pin_default, **site}
+            {**settings, "plugs": {}, **site}
         )
-        if result[alias].allow_arm and not result[alias].arm_pin_from_request and "arm_pin" not in site:
-            raise ValueError("arming requires an explicit PIN for that site")
     for attribute in ("installation", "port", "token"):
         if len({getattr(site, attribute) for site in result.values()}) != len(result):
             raise ValueError(f"each site must have a unique {attribute}")

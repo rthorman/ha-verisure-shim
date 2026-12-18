@@ -8,29 +8,3 @@ rest_command:
     timeout: 45
     verify_ssl: true
 
-  verisure_arm:
-    url: "https://verisure-shim.example.net:8443/v1/alarm/arm"
-    method: POST
-    headers:
-      authorization: !secret verisure_shim_authorization
-      if-match: !secret verisure_shim_policy_etag
-    timeout: 45
-    verify_ssl: true
-
-  verisure_example_plug_on:
-    url: "https://verisure-shim.example.net:8443/v1/plugs/example-plug/on"
-    method: POST
-    headers:
-      authorization: !secret verisure_shim_authorization
-      if-match: !secret verisure_shim_policy_etag
-    timeout: 45
-    verify_ssl: true
-
-  verisure_example_plug_off:
-    url: "https://verisure-shim.example.net:8443/v1/plugs/example-plug/off"
-    method: POST
-    headers:
-      authorization: !secret verisure_shim_authorization
-      if-match: !secret verisure_shim_policy_etag
-    timeout: 45
-    verify_ssl: true

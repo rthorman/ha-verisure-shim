@@ -13,7 +13,7 @@ tested on that installation and what was exercised with simulated responses.
 3. Install **Verisure Shim** from Marketplace using the [repository link](https://my.home-assistant.io/redirect/marketplace_repository/?owner=rthorman&repository=ha-verisure-shim&category=integration) once the release is available. For manual installation, copy `custom_components/verisure_shim` from the matching release into `/config/custom_components/verisure_shim` and restart HA. In **Settings → Devices & services → Add integration**, select **Verisure Shim**. Enter the bare HTTPS origin, for example `https://192.0.2.10:8443`, and the dedicated shim bearer token. With a trusted public certificate, leave the PEM field empty. With private trust, paste the private CA certificate or the exact self-signed server certificate. The URL host or IP must match the server certificate's subject alternative name. The TLS context verifies the chain, identity and expiry with either trust setup.
 4. Verify the HA status entities and inspect the controls before wiring them into automations. Use the existing authorized on-site test process for any real action. Disable duplicate legacy automations only after migration is verified. For rollback, disable the custom integration and restore the old examples against the shim. If reverting the shim as well, disable the custom integration first. Its discovery requires v1 capabilities and state. Keep the provider's independent manual alarm controls available.
 
-Keep the shim listener and firewall limited to the intended internal connection. Generate a new shim token locally with `python -m shim token`. Replace `token` in the private shim config and restart the shim to revoke the old token immediately at the service. In HA, reauthenticate or use **Reconfigure** to enter the replacement. Token rotation leaves the Verisure session alone. Back up or handle the HA config entry like `secrets.yaml`.
+Keep the shim listener and firewall limited to the intended internal connection. Generate a new shim token locally with `python -m shim token`. Replace `token` in the private shim config and restart the shim to revoke the old token immediately at the service. In HA, reauthenticate or use **Reconfigure** to enter the replacement. Token rotation leaves the Verisure session alone. The HA config entry contains the scoped shim token. Restrict access to Home Assistant's configuration directory and its backups, and use trusted HTTPS for Home Assistant clients.
 
 ## Multiple installations on one account
 
@@ -89,6 +89,16 @@ In Home Assistant, open **Settings → Devices & services → Devices**, select 
 shim device, click the pencil, and choose its **Area**. Assign the device once
 to move all its measurements together. Use an Area card on custom dashboards
 or add the individual sensor entities to a dashboard section.
+
+Home Assistant controls access to the switch and button entities. A dashboard
+layout only changes what it displays. Use the administrator-only PIN prompt
+over HTTPS for per-request Away arming, and review which users and automations
+can control entities before enabling any stored-PIN arm button.
+
+Use a new alias for a replacement plug, even if it serves the same room.
+Review affected Home Assistant automations before reassigning an alias or
+moving a site to another listener. Resolve any unconfirmed commands before
+moving or renaming a site's state directory.
 
 ## Review inventory on the shim VM
 

@@ -1,7 +1,7 @@
 # Enroll Verisure and configure Home Assistant
 
 For capability-driven controls, use the [Home Assistant integration](ha-integration.md).
-The YAML examples below remain available during migration and rollback.
+The read-only YAML examples support connection checks during migration and rollback.
 
 Run the guest commands in this guide inside the Debian shim VM. Apply the HA
 configuration on Home Assistant. The [G6 deployment guide](deploy-g6.md) installs the
@@ -24,7 +24,7 @@ sudoedit /etc/verisure-shim/config.toml
 | --- | --- |
 | `host` and `port` | The guest's reserved service IP and HTTPS port, normally 8443 |
 | `username` and `password` | The dedicated Verisure account |
-| `arm_pin` | The account's Verisure alarm PIN, quoted as a string |
+| `arm_pin` | The Verisure alarm PIN as a quoted string, required for stored-PIN arming |
 | `token` | The generated HA token |
 | `arm_mode` | One fixed mode, either `away` or `home` |
 | `certificate` and `private_key` | Absolute paths to the shim's TLS certificate and key |
@@ -60,7 +60,7 @@ Entries in the old `alias = "device-id"` format give read-only access. Convert
 each entry explicitly after verifying the physical load. With both directions
 set to `false` a plug remains read-only. The inventory includes Verisure's
 hazardous flag. A write requires the current upstream flag to be explicitly
-false. Use only the example HA commands that correspond to granted directions.
+false. Use the custom integration to expose only the granted directions in HA.
 
 The guest's configuration and state directory hold the Verisure credentials,
 PIN and session. Treat them as private during transfers and backups. Home Assistant
@@ -139,14 +139,12 @@ sudo systemctl enable --now verisure-shim
 sudo systemctl status verisure-shim
 ```
 
-Apply Home Assistant's YAML changes. In Developer Tools, run
+For a read-only connection check, apply Home Assistant's YAML changes and run
 `rest_command.verisure_alarm_status` or `shell_command.verisure_alarm_status`,
-depending on the TLS setup. The read-only action should return the alarm
-state. Verify one approved plug before using the arm action. If an arm or plug
-result is unconfirmed, read its current state before sending another write.
+depending on the TLS setup. The action should return the alarm state.
 
-Use the status command to validate the connection. Before enabling writes in
-HA, remove its direct Verisure integration and revoke the credentials or
+Use the [custom integration](ha-integration.md) for writes in Home Assistant.
+Before enabling writes, remove its direct Verisure integration and revoke the credentials or
 trusted sessions it previously held. Confirm revocation with the provider and
 protect older HA backups that contain integration state. Run a supervised
 test of one approved plug and the configured mode after cutover. Use the
