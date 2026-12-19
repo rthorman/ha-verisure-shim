@@ -177,16 +177,12 @@ Every request requires the shim bearer token and HTTPS. Write requests also requ
 
 Errors use `{"error":"<stable_reason>"}`. `unknown_route` and `unauthorized` indicate local rejection. `provider_rejected` reflects an explicit provider rejection. Safety checks return `plug_write_safety_unverified` or `plug_identity_unverified`. `busy`, cooldown and provider-backoff responses may carry `Retry-After`. The `*_command_unconfirmed` and `command_unconfirmed` codes mean a mutation may have happened. A transport failure after a request could have been sent is treated the same way. HA normalizes and displays these codes without forwarding raw errors. The authority of a capability is limited to the running shim's current local policy. Backend availability and the provider's account permissions are evaluated independently.
 
-## Version 0.2 activation and room dashboard
+## Version 0.2 activation
 
 The provider session uses validated JSON bound to the exact enrolled credentials.
 Re-enroll on upgrade from pickle, when the account changes, or after an untrusted
 restore. Do not copy legacy cookie files into the new release. Apply matched HA
 client and shim releases. Existing read-only clients can continue using v1.
 
-For the native compound room views, copy `deploy/ha_dashboard.py` into the HA
-configuration directory, add the YAML configuration package from
-`deploy/home-assistant-dashboard.example.yaml`, and register the managed
-`verisure-status.yaml` dashboard at `verisure-security`. The generator owns that
-file and rebuilds it from HA's device and area registries. It does not write those
-registries. Keep unrelated dashboard customizations outside the generated file.
+Manage room dashboards in the Home Assistant configuration. Add the shim's
+entities to the appropriate views in the dashboard you use.
