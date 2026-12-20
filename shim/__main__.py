@@ -14,7 +14,7 @@ import socket
 import ssl
 import stat
 import tomllib
-from time import monotonic
+from time import monotonic, time
 from contextlib import AsyncExitStack, ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -28,7 +28,7 @@ import uvicorn
 from verisure import Error
 
 from .operator import InventoryReview, request_review, serve_review
-from .upstream import ARM_TARGETS, CommandError, Verisure, VerisureAccount
+from .upstream import ARM_TARGETS, OBSERVATION_MAX_AGE, CommandError, Verisure, VerisureAccount, observation, unavailable
 
 LOG = logging.getLogger("shim")
 ALIAS = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
@@ -36,6 +36,11 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_.-]{0,127}")
 PRINTED_PLUG_LABEL = re.compile(r"[A-Za-z0-9]{4} [A-Za-z0-9]{4}")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43,128}")
 DEFAULT_STATE = Path("/var/lib/verisure-shim")
+SNAPSHOT_INTERVAL = 60
+TRANSIENT_POLL_ERRORS = {
+    "verisure_backoff", "verisure_http_5xx", "verisure_read_timeout",
+    "verisure_transport_error", "verisure_unavailable",
+}
 
 
 @dataclass(frozen=True)
@@ -218,6 +223,8 @@ class App:
         self.site = site if site is not None else "default"
         self.shared = shared
         self.config = config
+        self._state = {"alarm": unavailable(), "plugs": {alias: unavailable() for alias in config.plugs}}
+        self._last_observed = {}
         self.arm_pin_from_request = getattr(config, "arm_pin_from_request", False)
         policy = [
             config.installation, config.allow_arm, config.arm_mode,
@@ -243,6 +250,7 @@ class App:
         """Project only permissions that are backed by registered routes."""
         return {
             "version": 1,
+            "cached_state": True,
             "policy_revision": self.policy_revision,
             "alarm": {
                 "state_type": "arm_state",
@@ -258,6 +266,59 @@ class App:
                 for alias in self.config.plugs
             },
         }
+
+    def cached_state(self):
+        status = self._state
+        now = time()
+
+        def fresh(item):
+            stamp = item["observed_at"]
+            if stamp is None or not -5 <= now - stamp <= OBSERVATION_MAX_AGE:
+                return unavailable()
+            return item
+
+        return {"version": 1, "alarm": fresh(status["alarm"]),
+                "plugs": {alias: fresh(item) for alias, item in status["plugs"].items()},
+                "retry_after": None, "sensors": self.backend.telemetry.current()}
+
+    def poll_snapshot(self):
+        """Publish a complete cache replacement while holding the account lock."""
+        start = monotonic()
+        status, errors = self.backend.snapshot()
+        previous = self._state
+        batch_failed = errors.get("batch") in TRANSIENT_POLL_ERRORS
+        if batch_failed or errors.get("alarm") in TRANSIENT_POLL_ERRORS:
+            status["alarm"] = {**previous["alarm"], "write_ready": False}
+        if batch_failed or errors.get("plugs") in TRANSIENT_POLL_ERRORS:
+            status["plugs"] = {
+                alias: {**item, "write_ready": False} for alias, item in previous["plugs"].items()
+            }
+        self._state = status
+        now = time()
+        feeds = {"alarm": [status["alarm"]], "plugs": status["plugs"].values()}
+        for feed, items in feeds.items():
+            observed = [item["observed_at"] for item in items if item["availability"] == "available"]
+            if observed:
+                self._last_observed[feed] = max(observed)
+        ages = {name: round(now - stamp, 1) for name, stamp in self._last_observed.items()}
+        for feed, code in errors.items():
+            LOG.warning("poll site=%s feed=%s error=%s elapsed_ms=%d observation_age_s=%s",
+                        self.site, feed, code, (monotonic() - start) * 1000,
+                        ages if feed == "batch" else ages.get(feed))
+        if not errors:
+            LOG.debug("poll site=%s result=ok elapsed_ms=%d", self.site, (monotonic() - start) * 1000)
+
+    def _record_write(self, path, result=None):
+        """Never serve the pre-write reading after a possibly dispatched write."""
+        status = self._state
+        alias = path.split("/")[3] if path.startswith("/v1/plugs/") else None
+        item = unavailable() if result is None else observation(
+            result["on" if alias is not None else "state"], time(), True,
+        )
+        if alias is None:
+            self._state = {**status, "alarm": item}
+        else:
+            self._state = {**status, "plugs": {**status["plugs"], alias: item}}
 
     async def __call__(self, scope, receive, send):
         try:
@@ -329,10 +390,11 @@ class App:
             action = partial(action, pins[0].decode("ascii"))
         elif pins:
             raise CommandError(400, "request_must_have_no_parameters")
-        job = self.backend.snapshot if snapshot else partial(self.backend.run, action)
+        if snapshot:
+            return self.cached_state()
         return await self.single_flight(
-            job, path if method == "POST" else None,
-            wait_when_busy=self.shared and (snapshot or (method == "POST" and path == "/v1/alarm/arm")),
+            partial(self.backend.run, action), path if method == "POST" else None,
+            wait_when_busy=self.shared and method == "POST" and path == "/v1/alarm/arm",
         )
 
     async def single_flight(self, action, write_path=None, *, wait_when_busy=False):
@@ -350,13 +412,19 @@ class App:
 
         def run():
             try:
+                if write_path:
+                    prior = self._state
+                    self._record_write(write_path)
                 result = action()
                 if write_path:
+                    self._record_write(write_path, result)
                     LOG.info("write site=%s path=%s result=%s", self.site, write_path,
                              "changed" if result.get("changed") else "unchanged")
                 return result
             except CommandError as error:
                 if write_path:
+                    if error.code in ("provider_rejected", "arm_cooldown", "plug_cooldown"):
+                        self._state = prior
                     LOG.info("write site=%s path=%s result=%s", self.site, write_path, error.code)
                 raise
             except Exception:
@@ -381,6 +449,34 @@ class SiteRouter:
             app = App(backend, config, lock=lock, site=alias, shared=len(configs) > 1)
             self.listeners[config.port] = (app, InventoryReview(backend, config, state))
 
+    async def refresh_status(self):
+        """Stagger site batches and skip missed turns rather than catching up."""
+        apps = [app for app, _ in self.listeners.values()]
+        start = monotonic()
+        phases = {app: index * SNAPSHOT_INTERVAL / len(apps) for index, app in enumerate(apps)}
+        due = {app: start + phase for app, phase in phases.items()}
+        while True:
+            app = min(due, key=due.get)
+            await asyncio.sleep(max(0, due[app] - monotonic()))
+            now = monotonic()
+            backoff = app.backend.account.backoff_until
+            if now < backoff:
+                due[app] = backoff + phases[app]
+                continue
+            try:
+                await app.single_flight(app.poll_snapshot)
+            except CommandError as error:
+                if error.code != "busy":
+                    raise
+                due[app] = now + 2
+                continue
+            except Exception as error:  # noqa: BLE001 - Log only the type of unexpected failures.
+                LOG.error("poll site=%s unexpected_error=%s", app.site, type(error).__name__)
+            finished = monotonic()
+            due[app] = now + SNAPSHOT_INTERVAL
+            if due[app] <= finished:
+                due[app] = finished + SNAPSHOT_INTERVAL
+
     async def refresh_telemetry(self):
         while True:
             for app, _ in self.listeners.values():
@@ -399,13 +495,14 @@ class SiteRouter:
             async with AsyncExitStack() as stack:
                 for app, operator in self.listeners.values():
                     await stack.enter_async_context(serve_review(app, operator))
-                telemetry = asyncio.create_task(self.refresh_telemetry())
+                maintenance = [asyncio.create_task(task()) for task in (self.refresh_status, self.refresh_telemetry)]
                 try:
                     await send({"type": "lifespan.startup.complete"})
                     await receive()
                 finally:
-                    telemetry.cancel()
-                    await asyncio.gather(telemetry, return_exceptions=True)
+                    for task in maintenance:
+                        task.cancel()
+                    await asyncio.gather(*maintenance, return_exceptions=True)
             await send({"type": "lifespan.shutdown.complete"})
             return
         server = scope.get("server")

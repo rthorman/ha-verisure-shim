@@ -106,6 +106,30 @@ On an existing guest, verify the limits after activating the updated unit.
 If the effective values differ from 112 MiB and 128 MiB, review the listed
 drop-ins for locally configured limits.
 
+## Check polling after rollout
+
+The status worker submits one read-only batch per minute per installation. A
+batch has a 15-second read timeout and shares a 25-second budget across known
+Verisure origins. Each new attempt uses the remaining budget. A socket read
+already in progress can finish or reach its timeout after that deadline. Rate
+limits pause queued polls for both sites. The pause starts at one minute,
+backs off up to 15 minutes on repeated limits, and honors longer provider
+`Retry-After` values. Write checks and optional telemetry use the same
+single-flight account lock.
+
+Poll warning logs identify the site, the affected feed or batch, the failure
+category, the elapsed time and the age of the last available observation.
+Debug logs include successful poll durations. Only the projected local
+observations are retained in the status cache.
+
+Compare one full day on each version, outside the network rebuild and under
+similar network conditions. Use one version at a time for the account. For
+each site, compare the count, total duration and longest span of unavailable
+observations in Home Assistant. Review poll warnings and observation ages to
+associate gaps with individual feeds, slow requests, or provider backoff.
+Record `MemoryCurrent`, `MemoryPeak` and changes in `memory.events` for the
+same periods.
+
 ## Backup boundaries
 
 Keep shim configuration and state backups on **local-only storage, even when

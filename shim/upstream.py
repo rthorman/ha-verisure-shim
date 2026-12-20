@@ -6,6 +6,8 @@ import os
 import tempfile
 import secrets
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from hashlib import scrypt
 from hmac import compare_digest
 from http.cookiejar import Cookie
@@ -13,7 +15,10 @@ from pathlib import Path
 from time import monotonic, sleep, time
 
 import requests
+from urllib3.util import Timeout
+from urllib3.exceptions import HTTPError, ReadTimeoutError
 from verisure import AuthenticationError, Error, LoginError, RateLimitError, Session
+from verisure.session import _response_signals_rate_limit
 
 from .state import save_json
 
@@ -23,6 +28,10 @@ _sdk_logger = logging.getLogger("verisure")
 _sdk_logger.addHandler(logging.NullHandler())
 _sdk_logger.propagate = False
 DISARMED = "DISARMED"
+OBSERVATION_MAX_AGE = 90
+SNAPSHOT_BUDGET = 25
+SNAPSHOT_READ_TIMEOUT = 15
+SNAPSHOT_MAX_REPLY = 256 * 1024
 PLUG_COOLDOWN_SECONDS = 15
 ARM_TARGETS = {
     "away": ("ARMED_AWAY", "armStateArmAway"),
@@ -33,10 +42,23 @@ ARM_TARGETS = {
 class CommandError(Exception):
     """A safe error code to share with Home Assistant."""
 
-    def __init__(self, status, code):
+    def __init__(self, status, code, retry_after=None):
         super().__init__(code)
         self.status = status
         self.code = code
+        self.retry_after = retry_after
+
+
+def retry_after(value):
+    if not value:
+        return None
+    if value.isascii() and value.isdecimal() and len(value) <= 9:
+        return int(value)
+    try:
+        delay = parsedate_to_datetime(value) - datetime.now(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(0, int(delay.total_seconds()) + 1)
 
 
 def data_from(response):
@@ -92,6 +114,76 @@ class CloudSession(Session):
         if enrolled is None:
             raise LoginError("No enrolled session")
         self._cookies = enrolled.copy()
+
+    def read_snapshot(self, *operations):
+        """Fetch one site's read-only batch with bounded failover and response size."""
+        deadline = monotonic() + SNAPSHOT_BUDGET
+        failure = CommandError(502, "verisure_unavailable")
+        for origin in tuple(self._base_urls):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            try:
+                with self._send(
+                    "POST", origin + "/graphql",
+                    headers={"APPLICATION_ID": "PS_PYTHON", "Accept": "application/json",
+                             "Accept-Encoding": "identity"},
+                    cookies=self._cookies, data=json.dumps(operations), stream=True,
+                    timeout=Timeout(total=remaining, connect=5, read=SNAPSHOT_READ_TIMEOUT),
+                ) as response:
+                    delay = retry_after(response.headers.get("Retry-After"))
+                    if response.status_code == 429 or (response.status_code == 503 and delay is not None):
+                        raise CommandError(503, "verisure_backoff", delay)
+                    if response.status_code < 400 and response.status_code != 200:
+                        raise CommandError(502, "verisure_http_error")
+                    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                        raise CommandError(502, "verisure_response_invalid")
+                    body = bytearray()
+                    # Check the shared deadline between reads, including for a
+                    # response that trickles in without hitting the idle timeout.
+                    while monotonic() < deadline:
+                        chunk = response.raw.read1(8192, decode_content=False)
+                        if not chunk:
+                            break
+                        if len(body) + len(chunk) > SNAPSHOT_MAX_REPLY:
+                            raise CommandError(502, "verisure_response_too_large")
+                        body.extend(chunk)
+                    if monotonic() >= deadline:
+                        raise CommandError(502, "verisure_read_timeout")
+                    if response.status_code != 200:
+                        if _response_signals_rate_limit(body.decode(errors="replace")):
+                            raise CommandError(503, "verisure_backoff", delay)
+                        if response.status_code in (401, 403):
+                            raise CommandError(503, "verisure_authentication_failed")
+                        if response.status_code >= 500:
+                            failure = CommandError(502, "verisure_http_5xx")
+                            continue
+                        raise CommandError(502, "verisure_http_error")
+                    try:
+                        reply = json.loads(body)
+                    except (ValueError, UnicodeError, RecursionError):
+                        raise CommandError(502, "verisure_response_invalid") from None
+            except (requests.Timeout, TimeoutError, ReadTimeoutError):
+                failure = CommandError(502, "verisure_read_timeout")
+                continue
+            except (requests.RequestException, HTTPError, OSError):
+                failure = CommandError(502, "verisure_transport_error")
+                continue
+            except CommandError as error:
+                if error.code == "verisure_read_timeout":
+                    failure = error
+                    continue
+                raise
+            if not isinstance(reply, list) or len(reply) != len(operations):
+                raise CommandError(502, "verisure_response_invalid")
+            if all(isinstance(item, dict) and item.get("errors") and "SYS_00004" in json.dumps(item["errors"])
+                   for item in reply):
+                failure = CommandError(502, "verisure_unavailable")
+                continue
+            self._base_urls.remove(origin)
+            self._base_urls.insert(0, origin)
+            return reply, delay
+        raise failure
 
     def mutate_once(self, operation):
         # vsure 2.10.2 retries requests on transport errors and 5xx. Keep its
@@ -151,6 +243,20 @@ class VerisureAccount:
         )
         self.last_refresh = None
         self.backoff_until = 0.0
+        self._snapshot_backoff = 60
+
+    def defer_snapshot(self, error):
+        if error.code not in ("verisure_backoff", "verisure_authentication_failed"):
+            return
+        if error.code == "verisure_authentication_failed":
+            self.last_refresh = None
+        self.backoff_until = max(
+            self.backoff_until, monotonic() + max(error.retry_after or 0, self._snapshot_backoff)
+        )
+        self._snapshot_backoff = min(self._snapshot_backoff * 2, 900)
+
+    def reset_snapshot_backoff(self):
+        self._snapshot_backoff = 60
 
     def _credential_binding(self, salt):
         identity = json.dumps([self.config.username, self.config.password]).encode()
@@ -290,12 +396,15 @@ class Verisure:
     def _read(self, operation):
         return record(data_from(self.session.request(operation)), "installation")
 
-    def alarm(self):
-        reply = self._read(self.session.arm_state(self.config.installation))
+    @staticmethod
+    def alarm_state(reply):
         state = record(reply, "armState").get("statusType")
         if state not in (DISARMED, "ARMED_AWAY", "ARMED_HOME"):
             raise CommandError(502, "alarm_state_unknown")
-        return {"state": state}
+        return state
+
+    def alarm(self):
+        return {"state": self.alarm_state(self._read(self.session.arm_state(self.config.installation)))}
 
     def _persist_pending(self, pending):
         if self.pending_path is not None:
@@ -438,7 +547,10 @@ class Verisure:
         raise CommandError(502, "plug_command_unconfirmed")
 
     def inventory(self):
-        reply = self._read(self.session.smartplugs(self.config.installation))
+        return self.parse_inventory(self._read(self.session.smartplugs(self.config.installation)))
+
+    @staticmethod
+    def parse_inventory(reply):
         plugs = reply.get("smartplugs")
         if not isinstance(plugs, list):
             raise CommandError(502, "verisure_response_invalid")
@@ -460,45 +572,65 @@ class Verisure:
         return list(inventory.values())
 
     def snapshot(self):
-        """Read both feeds once and return only configured aliases and observations."""
-        alarm = unavailable()
-        plugs = {alias: unavailable() for alias in self.config.plugs}
-        retry = None
+        """Read one site's batch and project the two feeds independently."""
+        status = {"alarm": unavailable(), "plugs": {alias: unavailable() for alias in self.config.plugs}}
+        if monotonic() < self.account.backoff_until:
+            return status, {"batch": "verisure_backoff"}
+        operations = [self.session.arm_state(self.config.installation)]
+        if self.config.plugs:
+            operations.append(self.session.smartplugs(self.config.installation))
+        errors = {}
         try:
-            alarm = observation(
-                self.run(self.alarm)["state"], time(),
-                getattr(self.config, "allow_arm", False)
-                and ("alarm" not in self.pending or time() >= self.pending["alarm"]),
-            )
+            reply, delay = self.run(lambda: self.session.read_snapshot(*operations))
         except CommandError as error:
-            if error.code == "alarm_state_unknown":
-                alarm = observation(None, time())
-            if error.status in (429, 503):
-                retry = 30
-        if plugs:
+            self.account.defer_snapshot(error)
+            errors["batch"] = error.code
+            return status, errors
+
+        observed_at = time()
+        fields = {}
+        for feed, envelope in zip(("alarm", "plugs"), reply):
             try:
-                inventory = {item["id"]: item for item in self.run(self.inventory)}
+                if isinstance(envelope, dict) and envelope.get("errors") and _response_signals_rate_limit(
+                    json.dumps(envelope["errors"])
+                ):
+                    raise CommandError(503, "verisure_backoff")
+                fields[feed] = record(data_from(envelope), "installation")
             except CommandError as error:
-                if error.status in (429, 503):
-                    retry = 30
+                errors[feed] = error.code
+        if "verisure_backoff" in errors.values():
+            self.account.defer_snapshot(CommandError(503, "verisure_backoff", delay))
+        else:
+            self.account.reset_snapshot_backoff()
+        if "alarm" in fields:
+            try:
+                state = self.alarm_state(fields["alarm"])
+                status["alarm"] = observation(
+                    state, observed_at, self.config.allow_arm and observed_at >= self.pending.get("alarm", 0),
+                )
+            except CommandError as error:
+                errors["alarm"] = error.code
+                if error.code == "alarm_state_unknown":
+                    status["alarm"] = observation(None, observed_at)
+        if "plugs" in fields:
+            try:
+                inventory = {item["id"]: item for item in self.parse_inventory(fields["plugs"])}
+            except CommandError as error:
+                errors["plugs"] = error.code
             else:
-                observed_at = time()
                 for alias, policy in self.config.plugs.items():
-                    if (item := inventory.get(policy.device_id)) is not None:
-                        label = policy.device_id
+                    label = policy.device_id
+                    if (item := inventory.get(label)) is not None:
                         ready = (
                             (policy.allow_on or policy.allow_off)
                             and item["hazardous"] is False
                             and self._identity_matches(label, {
                                 "__typename": item["kind"], "area": item["location"],
                             })
-                            and (label not in self.pending or time() >= self.pending[label])
+                            and observed_at >= self.pending.get(label, 0)
                         )
-                        plugs[alias] = observation(item["state"], observed_at, ready)
-        return {
-            "version": 1, "alarm": alarm, "plugs": plugs, "retry_after": retry,
-            "sensors": self.telemetry.current(),
-        }
+                        status["plugs"][alias] = observation(item["state"], observed_at, ready)
+        return status, errors
 
 
 def unavailable():

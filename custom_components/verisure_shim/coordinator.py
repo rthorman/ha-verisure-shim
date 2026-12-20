@@ -75,6 +75,7 @@ class Coordinator(DataUpdateCoordinator[Data]):
                     f"Shim read failed ({error.reason})", retry_after=retry
                 ) from None
             self._poll_failures = 0
+            self.update_interval = timedelta(seconds=10 if capabilities.cached_state else 30)
             if snapshot.retry_after:
                 self._defer(snapshot.retry_after)
             self._needs_observation = {
