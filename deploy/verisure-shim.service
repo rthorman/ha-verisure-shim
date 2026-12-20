@@ -32,7 +32,7 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 CapabilityBoundingSet=
 TasksMax=16
-MemoryHigh=80M
+MemoryHigh=112M
 MemoryMax=128M
 
 [Install]

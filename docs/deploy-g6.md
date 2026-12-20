@@ -10,8 +10,10 @@ trusted. A compromise of Fedora can expose both guests.
 Use the [Debian 13 amd64 genericcloud image](https://cloud.debian.org/images/cloud/trixie/latest/).
 The provisioner creates a **one-vCPU, 384 MiB RAM guest with a 4 GiB sparse
 disk**, UEFI firmware, one virtio interface and a serial console. The systemd
-unit caps service memory at 128 MiB. If first boot or package upgrades run
-short of guest RAM, raise it to 512 MiB and remeasure after the update.
+unit sets a 112 MiB memory pressure threshold (`MemoryHigh`) and a 128 MiB
+hard limit (`MemoryMax`). Crossing `MemoryHigh` triggers memory reclaim and
+can slow requests. If first boot or package upgrades run short of guest RAM,
+raise it to 512 MiB and remeasure after the update.
 
 The 384 MiB Debian guest booted under UEFI and KVM in WSL and passed a local
 HTTPS smoke test with the supplied systemd unit. At the end of the test the
@@ -86,6 +88,23 @@ For a temporary private bridge, start the shim VM only after its verified host
 firewall guard. Adapt the example staging VM unit to the local guard service,
 then disable direct libvirt autostart for the shim. This leaves the HA VM's normal
 boot configuration in place.
+
+## Check service memory
+
+During normal polling, check the service's current usage, peak, and effective
+limits. If requests stall, compare the cgroup's `memory.events` counters across
+two readings. A rising `high` counter indicates repeated pressure at the
+threshold. Rising `oom` or `oom_kill` counters indicate an out-of-memory event.
+
+```sh
+systemctl show verisure-shim.service \
+  -p MemoryCurrent -p MemoryPeak -p MemoryHigh -p MemoryMax -p DropInPaths
+sudo cat /sys/fs/cgroup/system.slice/verisure-shim.service/memory.events
+```
+
+On an existing guest, verify the limits after activating the updated unit.
+If the effective values differ from 112 MiB and 128 MiB, review the listed
+drop-ins for locally configured limits.
 
 ## Backup boundaries
 
