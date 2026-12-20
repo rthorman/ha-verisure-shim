@@ -69,21 +69,27 @@ class InventoryTests(unittest.TestCase):
         backend.approved[item["id"]] = {
             field: item[field] for field in ("kind", "location", "hazardous")
         }
-        replies = Mock(
-            side_effect=[
-                {"state": "DISARMED"},
-                [row(), row("new-plug")],
-                {"state": "DISARMED"},
-                [row("replacement")],
+        def batch(*ids):
+            return [
+                {"data": {"installation": {"armState": {"statusType": "DISARMED"}}}},
+                {"data": {"installation": {"smartplugs": [
+                    {"currentState": "OFF", "isHazardous": False,
+                     "device": {"deviceLabel": label, "__typename": item["kind"], "area": item["location"]}}
+                    for label in ids
+                ]}}},
             ]
-        )
-        backend.run = replies
-        data = backend.snapshot()
+
+        backend.session.read_snapshot.side_effect = [
+            (batch("provider-a", "new-plug"), None), (batch("replacement"), None),
+        ]
+        backend.run = lambda action: action()
+        data, errors = backend.snapshot()
+        self.assertEqual(errors, {})
         self.assertEqual(set(data["plugs"]), {"lamp"})
         self.assertTrue(data["plugs"]["lamp"]["write_ready"])
         self.assertNotIn("provider-a", json.dumps(data))
         self.assertEqual(
-            backend.snapshot()["plugs"]["lamp"]["availability"], "unavailable"
+            backend.snapshot()[0]["plugs"]["lamp"]["availability"], "unavailable"
         )
 
 

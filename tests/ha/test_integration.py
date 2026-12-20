@@ -8,6 +8,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from time import time
 from types import SimpleNamespace
@@ -84,6 +85,7 @@ class Backend:
         self.hazard = False
         self.stale = False
         self.absent = set()
+        self.telemetry = SimpleNamespace(current=self.sensors)
 
     def run(self, action):
         return action()
@@ -106,26 +108,27 @@ class Backend:
         self.plugs[label] = on
         return {"on": on, "changed": changed}
 
+    def sensors(self):
+        now = time()
+        return {
+            f"{kind}-{'a' * 24}": {
+                "kind": kind, "device": "a" * 24, "name": "Example room A",
+                "value": value, "observed_at": now, "reported_at": now - 60,
+            }
+            for kind, value in (("temperature", 20.5), ("humidity", 44), ("opening", False))
+        }
+
     def snapshot(self):
         now = time() - (95 if self.stale else 0)
         return {
-            "version": 1,
             "alarm": observation("DISARMED", now),
-            "retry_after": None,
-            "sensors": {
-                f"{kind}-{'a' * 24}": {
-                    "kind": kind, "device": "a" * 24, "name": "Example room A",
-                    "value": value, "observed_at": now, "reported_at": now - 60,
-                }
-                for kind, value in (("temperature", 20.5), ("humidity", 44), ("opening", False))
-            },
             "plugs": {
                 alias: unavailable()
                 if alias in self.absent
                 else observation(self.plugs[policy.device_id], now, not self.hazard)
                 for alias, policy in self.config.plugs.items()
             },
-        }
+        }, {}
 
 class ContractTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -206,6 +209,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
             plugs=POLICIES if policies is None else policies,
         )
         self.app = App(self.backend, self.backend.config)
+        self.app.poll_snapshot()
 
     async def asgi(self, scope, receive, send):
         if self.old and scope["path"] in ("/v1/capabilities", "/v1/state"):
@@ -287,6 +291,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ha_entities_revocation_and_visible_failures(self):
         hass, entry = await self.load_ha()
+        self.assertEqual(entry.runtime_data.update_interval, timedelta(seconds=10))
         registry = entity_registry.async_get(hass)
 
         def find(platform, key):
@@ -356,7 +361,10 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
             )
         await hass.async_block_till_done()
         self.assertEqual(events[-1]["category"], "unconfirmed")
-        self.assertIs(entry.runtime_data.observed("both").state, False)
+        await entry.runtime_data.async_refresh()
+        self.assertIsNone(entry.runtime_data.observed("both"))
+        self.assertEqual(hass.states.get(switch).state, "unknown")
+        self.app.poll_snapshot()
         await entry.runtime_data.async_refresh()
         self.assertEqual(hass.states.get(switch).state, "off")
         self.assertEqual(len(self.backend.writes), 2)
@@ -375,6 +383,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
             hass.states.get(find("button", "alarm:arm")).state, "unavailable"
         )
         self.backend.hazard = True
+        self.app.poll_snapshot()
         await entry.runtime_data.async_refresh()
         self.assertEqual(hass.states.get(switch).state, "off")
         self.assertEqual(hass.states.get(plug_control).state, "plug_write_not_ready")
@@ -387,6 +396,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.backend.writes), 2)
         self.backend.hazard = False
         self.backend.stale = True
+        self.app.poll_snapshot()
         await entry.runtime_data.async_refresh()
         self.assertEqual(hass.states.get(switch).state, "unknown")
         with self.assertRaisesRegex(HomeAssistantError, "current observation"):
@@ -407,6 +417,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(new)
         self.assertNotEqual(hass.states.get(new).state, "unavailable")
         self.backend.absent.add("new-approved")
+        self.app.poll_snapshot()
         await entry.runtime_data.async_refresh()
         with self.assertRaisesRegex(HomeAssistantError, "current observation"):
             await hass.services.async_call(
@@ -415,6 +426,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["category"], "unavailable")
         self.assertEqual(len(self.backend.writes), 2)
         self.backend.absent.clear()
+        self.app.poll_snapshot()
         await entry.runtime_data.async_refresh()
         self.assertEqual(find("button", "plug:new-approved:on"), new)
         self.assertNotEqual(hass.states.get(new).state, "unavailable")

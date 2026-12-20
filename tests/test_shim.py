@@ -3,14 +3,16 @@ import json
 import logging
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
+from time import monotonic, time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import requests
 
 from shim.__main__ import App, Config, PlugPolicy, SiteRouter, load_sites, lock_state
-from shim.upstream import CloudSession, CommandError, Verisure, VerisureAccount
+from shim.upstream import CloudSession, CommandError, Verisure, VerisureAccount, observation, unavailable
 
 CONFIG = SimpleNamespace(
     token="a" * 43,
@@ -34,6 +36,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.backend.alarm.return_value = {"state": "DISARMED"}
         self.backend.arm.return_value = {"state": "ARMED_AWAY"}
         self.backend.set_plug.return_value = {"on": True}
+        self.backend.telemetry.current.return_value = {}
         self.app = App(self.backend, CONFIG)
 
     async def request(
@@ -116,7 +119,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         with self.app.lock:
             status, data = await self.request("GET", "/v1/capabilities")
         self.assertEqual(status, 200)
-        self.assertEqual(data, {"version": 1, "policy_revision": self.app.policy_revision, "alarm": {"state_type": "arm_state", "arm_mode": "away"},
+        self.assertEqual(data, {"version": 1, "cached_state": True, "policy_revision": self.app.policy_revision, "alarm": {"state_type": "arm_state", "arm_mode": "away"},
                                 "plugs": {
                                     "example-plug": {"state_type": "boolean", "on": True, "off": True},
                                     "on-only": {"state_type": "boolean", "on": True, "off": False},
@@ -197,6 +200,101 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             (502, {"error": "arm_command_unconfirmed"}),
         )
         self.backend.arm.assert_called_once()
+
+    async def test_cached_reads_are_local_during_work_and_expire(self):
+        stamp = time()
+        lamp = observation(False, stamp)
+        status = {"alarm": observation("DISARMED", stamp),
+                  "plugs": {alias: lamp for alias in CONFIG.plugs}}
+        self.backend.snapshot.return_value = status, {}
+        self.assertEqual((await self.request("GET", "/v1/state"))[1]["alarm"], unavailable())
+        await self.app.single_flight(self.app.poll_snapshot)
+        with self.app.lock:
+            code, cached = await self.request("GET", "/v1/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(cached["plugs"]["example-plug"], lamp)
+        self.backend.run.assert_not_called()
+        self.backend.snapshot.assert_called_once_with()
+
+        self.backend.snapshot.return_value = ({"alarm": unavailable(), "plugs": {}},
+                                              {"batch": "verisure_read_timeout"})
+        with self.assertLogs("shim", level="WARNING") as logs:
+            await self.app.single_flight(self.app.poll_snapshot)
+        self.assertIn("site=default feed=batch error=verisure_read_timeout", logs.output[0])
+        retained = (await self.request("GET", "/v1/state"))[1]
+        self.assertEqual(retained["alarm"], {**status["alarm"], "write_ready": False})
+        with patch("shim.__main__.time", return_value=stamp + 91):
+            self.assertEqual((await self.request("GET", "/v1/state"))[1]["alarm"], unavailable())
+
+    async def test_uncertain_write_invalidates_only_its_observation(self):
+        stamp = time()
+        self.backend.snapshot.return_value = ({
+            "alarm": observation("DISARMED", stamp),
+            "plugs": {alias: observation(False, stamp) for alias in CONFIG.plugs},
+        }, {})
+        await self.app.single_flight(self.app.poll_snapshot)
+        self.backend.set_plug.side_effect = CommandError(502, "plug_command_unconfirmed")
+        self.assertEqual((await self.request("POST", "/v1/plugs/example-plug/on"))[0], 502)
+        _, cached = await self.request("GET", "/v1/state")
+        self.assertEqual(cached["plugs"]["example-plug"], unavailable())
+        self.assertEqual(cached["alarm"]["observed_at"], stamp)
+        self.assertEqual(cached["plugs"]["on-only"]["observed_at"], stamp)
+
+
+class SnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.session = CloudSession("user", "password")
+
+    def response(self, status, body=b"", headers=None):
+        response = requests.Response()
+        response.status_code = status
+        response.headers = headers or {}
+        response.raw = BytesIO(body)
+        response.raw.read1 = Mock(side_effect=lambda size, **_: response.raw.read(size))
+        return response
+
+    def test_batch_uses_remaining_budget_when_failing_over(self):
+        alarm = self.session.arm_state(CONFIG.installation)
+        plugs = self.session.smartplugs(CONFIG.installation)
+        replies = iter([self.response(502), self.response(200, b'[{"data": {}}, {"data": {}}]')])
+        with patch.object(self.session, "_send", side_effect=lambda *a, **kw: next(replies)) as send:
+            with patch("shim.upstream.monotonic", side_effect=[0, 0, 0, 10, 10, 10, 10, 10]):
+                self.assertEqual(self.session.read_snapshot(alarm, plugs), ([{"data": {}}, {"data": {}}], None))
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(json.loads(send.call_args.kwargs["data"]), [alarm, plugs])
+        self.assertEqual(send.call_args_list[0].kwargs["timeout"].total, 25)
+        self.assertEqual(send.call_args_list[1].kwargs["timeout"].total, 15)
+
+    def test_throttling_stops_failover_and_honors_retry_after(self):
+        for reply, delay in (
+            (self.response(429, headers={"Retry-After": "120"}), 120),
+            (self.response(403, b'{"error": "AUT_00021"}'), None),
+        ):
+            with patch.object(self.session, "_send", return_value=reply) as send:
+                with self.assertRaisesRegex(CommandError, "verisure_backoff") as raised:
+                    self.session.read_snapshot(self.session.arm_state(CONFIG.installation))
+                self.assertEqual(raised.exception.retry_after, delay)
+                send.assert_called_once()
+
+    def test_response_size_is_capped(self):
+        with patch.object(self.session, "_send", return_value=self.response(200, b"x" * (256 * 1024 + 1))):
+            with self.assertRaisesRegex(CommandError, "verisure_response_too_large"):
+                self.session.read_snapshot(self.session.arm_state(CONFIG.installation))
+
+    def test_partial_batch_keeps_healthy_feed_and_sets_account_backoff(self):
+        backend = Verisure(CONFIG, Path("unused"), session=self.session)
+        with patch.object(backend.account, "_refresh"), patch.object(self.session, "read_snapshot") as read:
+            read.return_value = ([
+                {"data": {"installation": {"armState": {"statusType": "DISARMED"}}}},
+                {"errors": [{"message": "AUT_00021"}]},
+            ], 120)
+            status, errors = backend.snapshot()
+            self.assertEqual(status["alarm"]["state"], "DISARMED")
+            self.assertEqual(status["plugs"]["example-plug"], unavailable())
+            self.assertEqual(errors, {"plugs": "verisure_backoff"})
+            self.assertGreater(backend.account.backoff_until - monotonic(), 119)
+            self.assertEqual(backend.snapshot()[1], {"batch": "verisure_backoff"})
+            read.assert_called_once()
 
 
 def installation(**values):
@@ -497,6 +595,41 @@ class FilesystemTests(unittest.TestCase):
 
 
 class SiteRouterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_status_batches_are_staggered_and_resume_after_shared_backoff(self):
+        class Complete(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            account = Mock(backoff_until=0)
+            sites = {
+                name: SimpleNamespace(**{**vars(CONFIG), "port": port})
+                for name, port in (("site-a", 8443), ("site-b", 8444))
+            }
+            router = SiteRouter(sites, account, Path(directory))
+            now = 0.0
+            starts = []
+
+            async def poll(site):
+                starts.append((site, now))
+                if len(starts) == 1:
+                    account.backoff_until = 80
+
+            for app, _ in router.listeners.values():
+                async def single_flight(action, site=app.site):
+                    await poll(site)
+
+                app.single_flight = single_flight
+            async def sleep(seconds):
+                nonlocal now
+                if len(starts) == 4:
+                    raise Complete
+                now += seconds
+
+            with patch("shim.__main__.monotonic", lambda: now), patch("shim.__main__.asyncio.sleep", sleep):
+                with self.assertRaises(Complete):
+                    await router.refresh_status()
+            self.assertEqual(starts, [("site-a", 0), ("site-a", 80), ("site-b", 110), ("site-a", 140)])
+
     async def test_listener_port_and_token_scope_and_shared_cloud_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             account = Mock()

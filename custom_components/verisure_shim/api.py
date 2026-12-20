@@ -98,6 +98,7 @@ class Capabilities:
     plugs: dict[str, Plug]
     revision: str | None = None
     arm_pin_required: bool = False
+    cached_state: bool = False
 
     def allows(self, alias, action):
         if alias is None:
@@ -167,6 +168,7 @@ def parse_capabilities(data):
         or type(alarm.get("pin_required", False)) is not bool
         or (alarm.get("pin_required") and alarm["arm_mode"] is None)
         or not isinstance(plugs, dict)
+        or type(data.get("cached_state", False)) is not bool
     ):
         raise ShimError("protocol_mismatch")
     policies = {}
@@ -183,7 +185,10 @@ def parse_capabilities(data):
     revision = data.get("policy_revision")
     if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)):
         raise ShimError("protocol_mismatch")
-    return Capabilities(alarm["arm_mode"], policies, revision, alarm.get("pin_required", False))
+    return Capabilities(
+        alarm["arm_mode"], policies, revision, alarm.get("pin_required", False),
+        data.get("cached_state", False),
+    )
 
 
 def _observation(data, alarm=False):
