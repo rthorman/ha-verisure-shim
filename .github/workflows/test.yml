@@ -1,6 +1,10 @@
 name: Test shim and Home Assistant client
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '31 7 * * 1'
 
 permissions:
   contents: read
