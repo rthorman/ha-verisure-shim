@@ -99,8 +99,8 @@ and a physical host deployment were outside that test.
 
 ## License and attribution
 
-Copyright © 2026 Rickard Thorman. Developed by Rickard Thorman with assistance
-from OpenAI Codex. Project code is licensed under
+Copyright © 2026 Rickard Thorman. Developed under Rickard Thorman’s
+direction in collaboration with ChatGPT and Codex. Project code is licensed under
 [GNU Affero General Public License v3.0 only](LICENSE) (AGPL-3.0-only).
 
 The shim uses [vsure](https://pypi.org/project/vsure/) by Per Sandstrom, an
