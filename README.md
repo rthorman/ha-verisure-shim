@@ -45,6 +45,7 @@ token as a credential even for read-only access. See the
    Use the [local certificate procedure](docs/home-assistant.md#local-certificate-with-shell_command)
    when HA has no trusted certificate for the shim.
 4. [Install the capability-driven Home Assistant integration](docs/ha-integration.md).
+5. [Build and provision the Olimex ESP32-P4 Ethernet firmware](docs/olimex-esp32-p4.md).
 
 The guest profile starts at **one vCPU, 384 MiB of RAM and a 4 GiB sparse disk**.
 The shim uses one Python process with one cloud operation at a time. Home

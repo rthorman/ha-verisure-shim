@@ -1,0 +1,69 @@
+name: Build and verify Olimex ESP32-P4 firmware
+
+on:
+  push:
+    paths:
+      - "firmware/olimex-esp32-p4/**"
+      - "custom_components/verisure_shim/**"
+      - ".github/workflows/olimex-p4.yml"
+  pull_request:
+    paths:
+      - "firmware/olimex-esp32-p4/**"
+      - "custom_components/verisure_shim/**"
+      - ".github/workflows/olimex-p4.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.14"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libcjson-dev libssl-dev
+          python -m pip install "homeassistant==2026.12.2"
+          source_dir=firmware/olimex-esp32-p4
+          cc -std=c17 -Wall -Wextra -Werror -I/usr/include/cjson -I"$source_dir/main" \
+            "$source_dir/main/shim.c" "$source_dir/main/verisure.c" \
+            "$source_dir/main/telemetry.c" "$source_dir/tests/contract.c" \
+            -lcjson -lcrypto -o "$RUNNER_TEMP/olimex-contract"
+          PYTHONPATH=. python "$source_dir/tests/test_contract.py" "$RUNNER_TEMP/olimex-contract"
+  firmware:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        revision: [early, production]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Cross-compile with ESP-IDF 5.5.5
+        env:
+          REVISION: ${{ matrix.revision }}
+          ESP_IDF_IMAGE: espressif/idf:v5.5.5@sha256:6e2800a69f1c6521a5651da524f811e237d13e34cad369687916d0ad0bc4ef89
+        run: |
+          docker run --rm -v "$PWD:/workspace" -w /workspace "$ESP_IDF_IMAGE" \
+            firmware/olimex-esp32-p4/build.sh "$REVISION"
+      - name: Stage USB flashing files
+        env:
+          REVISION: ${{ matrix.revision }}
+        run: |
+          source_dir=firmware/olimex-esp32-p4
+          build_dir="$source_dir/build-$REVISION"
+          release="$RUNNER_TEMP/olimex-p4"
+          mkdir -p "$release/bootloader" "$release/partition_table"
+          cp "$build_dir"/{flash_args,flasher_args.json,verisure-shim-olimex-p4.bin} "$release/"
+          cp "$build_dir/bootloader/bootloader.bin" "$release/bootloader/"
+          cp "$build_dir/partition_table/partition-table.bin" "$release/partition_table/"
+          cp "$source_dir"/{provision.py,config.example.json,VSURE-LICENSE.txt} "$release/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verisure-shim-olimex-p4-${{ matrix.revision }}
+          path: ${{ runner.temp }}/olimex-p4

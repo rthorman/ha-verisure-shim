@@ -1,0 +1,6 @@
+/build*/
+/sdkconfig
+/sdkconfig.old
+/sdkconfig.generated.*
+/config.local.json
+/managed_components/

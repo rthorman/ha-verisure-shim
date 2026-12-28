@@ -1,0 +1,16 @@
+{
+  "username": "name@example.com",
+  "password": "replace-locally",
+  "hostname": "verisure-p4",
+  "display": false,
+  "certificate": "server.pem",
+  "private_key": "server.key",
+  "sites": [
+    {
+      "installation": "INSTALLATION_ID",
+      "token": "GENERATE_LOCALLY",
+      "port": 8443,
+      "plugs": {}
+    }
+  ]
+}
