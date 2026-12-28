@@ -1,5 +1,6 @@
 #include "shim.h"
 #include "panel.h"
+#include "panel_settings.h"
 #include "telemetry.h"
 #include "transport.h"
 #include "verisure.h"
@@ -56,6 +57,7 @@ static SemaphoreHandle_t cloud_lock;
 static SemaphoreHandle_t cache_lock;
 static EventGroupHandle_t network;
 static bool configured;
+static panel_mode boot_panel_mode;
 static atomic_uint poll_checks;
 
 static bool clock_ready(void)
@@ -503,6 +505,7 @@ static void usb_command(char *line)
         usb_output(!configured ? "unconfigured" : !clock_ready() ? "waiting_for_network_time" : "ready");
         return;
     }
+    if (panel_usb_command(state, boot_panel_mode, line)) return;
     if (!configured || !clock_ready() || xSemaphoreTake(cloud_lock, 0) != pdTRUE) {
         usb_output("unavailable");
         return;
@@ -617,6 +620,7 @@ void app_main(void)
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(nvs_open("verisure", NVS_READWRITE, &state));
     configured = load_settings();
+    boot_panel_mode = panel_load_mode(state, configured && settings.display ? PANEL_TWO_BUTTONS : PANEL_HEADLESS);
     usb_serial_jtag_driver_config_t usb = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
     usb.rx_buffer_size = 2048;
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb));
@@ -632,12 +636,12 @@ void app_main(void)
             ESP_ERROR_CHECK(services[i].revision[0] ? ESP_OK : ESP_FAIL);
             restore_approval(&services[i]);
         }
-        if (settings.display) panel_start("VERISURE", "SITES", panel_status);
         start_ethernet();
         for (size_t i = 0; i < settings.site_count; ++i) start_https(i);
         ESP_ERROR_CHECK(xTaskCreate(poll, "verisure-cloud", 14336, NULL, 4, NULL) == pdPASS ? ESP_OK : ESP_FAIL);
     } else {
         ESP_LOGI(TAG, "Waiting for configuration over USB");
     }
+    panel_start(boot_panel_mode, "VERISURE", "SITES", panel_status);
     ESP_ERROR_CHECK(xTaskCreate(usb_task, "verisure-usb", 16384, NULL, 4, NULL) == pdPASS ? ESP_OK : ESP_FAIL);
 }

@@ -7,9 +7,9 @@ import json
 import os
 from pathlib import Path
 import stat
-import time
-
 import serial
+
+from panelctl import exchange
 
 
 def read_private(path):
@@ -31,20 +31,6 @@ def payload(path):
     if len(data) >= 32768:
         raise ValueError("Provisioning file exceeds the firmware limit")
     return data
-
-
-def exchange(port, command, data=b"", timeout=60):
-    port.reset_input_buffer()
-    port.write(command.encode("ascii") + b"\n")
-    if data:
-        port.write(data)
-    port.flush()
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        line = port.readline(65536)
-        if line.startswith(b"SHIM ") and line.endswith(b"\n"):
-            return line[5:].rstrip().decode("utf-8")
-    raise TimeoutError("The board did not respond over USB")
 
 
 def main():

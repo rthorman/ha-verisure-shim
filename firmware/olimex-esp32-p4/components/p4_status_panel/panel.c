@@ -23,6 +23,7 @@ enum { PIN_CLOCK = 4, PIN_DATA = 53, PIN_CS = 5, PIN_DC = 22, PIN_RESET = 23,
 static const char *TAG = "p4-panel";
 static const char *product;
 static const char *stat;
+static panel_mode mode;
 static panel_read_status read_status;
 static SemaphoreHandle_t flushed;
 static esp_lcd_panel_handle_t lcd;
@@ -33,15 +34,20 @@ typedef struct {
     bool pressed;
 } button;
 
-static bool button_event(button *state, gpio_num_t pin)
+typedef enum { BUTTON_UNCHANGED, BUTTON_PRESSED, BUTTON_RELEASED } button_edge;
+
+static button_edge button_event(button *state, gpio_num_t pin)
 {
     state->history = (state->history << 1 | (gpio_get_level(pin) == 0)) & 7U;
     if (state->history == 7 && !state->pressed) {
         state->pressed = true;
-        return true;
+        return BUTTON_PRESSED;
     }
-    if (!state->history) state->pressed = false;
-    return false;
+    if (!state->history && state->pressed) {
+        state->pressed = false;
+        return BUTTON_RELEASED;
+    }
+    return BUTTON_UNCHANGED;
 }
 
 static uint16_t wire_color(uint16_t rgb)
@@ -94,26 +100,35 @@ static bool draw(unsigned page, panel_sample sample, bool unread)
     const uint16_t header = wire_color(0x1a4b), muted = wire_color(0xaf18);
     const uint16_t status = wire_color(sample.health == PANEL_READY ? 0x5e72 : 0xfcc6);
     char stat_line[26], checks_line[26];
-    snprintf(stat_line, sizeof(stat_line), "READY: %u OF %u", sample.ready, sample.total);
+    snprintf(stat_line, sizeof(stat_line), "%s: %u OF %u",
+             mode == PANEL_DISPLAY_ONLY ? stat : "READY", sample.ready, sample.total);
     snprintf(checks_line, sizeof(checks_line), "CHECKS: %lu", (unsigned long)sample.checks);
     for (unsigned y = 0; y < HEIGHT; y += BAND) {
         uint16_t fill = y < 48 || y >= 208 ? header : background;
         for (size_t i = 0; i < WIDTH * BAND; ++i) stripe[i] = fill;
         text(y, 16, 16, product, 2, white);
-        text(y, 16, 222, "NEXT: PAGE", 1, muted);
-        text(y, 190, 222, "ACK: NOTICE", 1, muted);
-        if (!page) {
-            text(y, 16, 74, "SERVICE", 2, muted);
-            text(y, 16, 112, health_text(sample.health), 2, status);
-            text(y, 16, 166, unread ? "NEW NOTICE" : "NO NEW NOTICES", 2, white);
-        } else if (page == 1) {
-            text(y, 16, 74, stat, 2, muted);
-            text(y, 16, 112, stat_line, 2, white);
-            text(y, 16, 166, checks_line, 2, white);
+        if (mode == PANEL_DISPLAY_ONLY) {
+            text(y, 16, 72, health_text(sample.health), 2, status);
+            text(y, 16, 114, stat_line, 2, white);
+            text(y, 16, 146, checks_line, 2, white);
+            text(y, 16, 178, unread ? "NEW NOTICE" : "NO NEW NOTICES", 2, white);
         } else {
-            text(y, 16, 74, "NOTICES", 2, muted);
-            text(y, 16, 112, health_text(sample.health), 2, status);
-            text(y, 16, 166, unread ? "PRESS ACK" : "UP TO DATE", 2, white);
+            text(y, 16, 222, mode == PANEL_ONE_BUTTON ? "PRESS: PAGE" : "NEXT: PAGE", 1, muted);
+            text(y, 190, 222, mode == PANEL_ONE_BUTTON ? "HOLD: ACK" : "ACK: NOTICE", 1, muted);
+            if (!page) {
+                text(y, 16, 74, "SERVICE", 2, muted);
+                text(y, 16, 112, health_text(sample.health), 2, status);
+                text(y, 16, 166, unread ? "NEW NOTICE" : "NO NEW NOTICES", 2, white);
+            } else if (page == 1) {
+                text(y, 16, 74, stat, 2, muted);
+                text(y, 16, 112, stat_line, 2, white);
+                text(y, 16, 166, checks_line, 2, white);
+            } else {
+                text(y, 16, 74, "NOTICES", 2, muted);
+                text(y, 16, 112, health_text(sample.health), 2, status);
+                const char *notice = mode == PANEL_ONE_BUTTON ? "HOLD TO ACK" : "PRESS ACK";
+                text(y, 16, 166, unread ? notice : "UP TO DATE", 2, white);
+            }
         }
         if (esp_lcd_panel_draw_bitmap(lcd, 0, (int)y, WIDTH, (int)y + BAND, stripe) != ESP_OK ||
             xSemaphoreTake(flushed, pdMS_TO_TICKS(350)) != pdTRUE) {
@@ -125,9 +140,12 @@ static bool draw(unsigned page, panel_sample sample, bool unread)
 
 static esp_err_t initialize(void)
 {
-    gpio_config_t inputs = {.pin_bit_mask = (1ULL << PIN_NEXT) | (1ULL << PIN_ACK),
-        .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE};
-    if (gpio_config(&inputs) != ESP_OK) return ESP_FAIL;
+    if (mode != PANEL_DISPLAY_ONLY) {
+        gpio_config_t inputs = {.pin_bit_mask = 1ULL << PIN_NEXT,
+            .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE};
+        if (mode == PANEL_TWO_BUTTONS) inputs.pin_bit_mask |= 1ULL << PIN_ACK;
+        if (gpio_config(&inputs) != ESP_OK) return ESP_FAIL;
+    }
     gpio_config_t backlight = {.pin_bit_mask = 1ULL << PIN_BACKLIGHT, .mode = GPIO_MODE_OUTPUT};
     if (gpio_config(&backlight) != ESP_OK) return ESP_FAIL;
     gpio_set_level(PIN_BACKLIGHT, 0);
@@ -184,21 +202,43 @@ static void task(void *unused)
     TickType_t last_action = xTaskGetTickCount();
     TickType_t last_check = last_action;
     bool lit = true;
+    bool one_pending = false;
+    TickType_t one_pressed_at = 0;
     for (;;) {
         bool change = false;
-        bool next_press = button_event(&next, PIN_NEXT);
-        bool ack_press = button_event(&acknowledge, PIN_ACK);
         TickType_t now = xTaskGetTickCount();
-        if (next_press || ack_press) {
-            last_action = now;
-            if (!lit) {
-                gpio_set_level(PIN_BACKLIGHT, 1);
-                lit = true;
-            } else {
-                if (next_press) page = (page + 1U) % 3U;
-                if (ack_press) unread = false;
+        if (mode == PANEL_ONE_BUTTON) {
+            button_edge edge = button_event(&next, PIN_NEXT);
+            if (edge == BUTTON_PRESSED) {
+                last_action = now;
+                one_pending = lit;
+                one_pressed_at = now;
+                if (!lit) {
+                    lit = true;
+                    gpio_set_level(PIN_BACKLIGHT, 1);
+                    change = true;
+                }
+            } else if (edge == BUTTON_RELEASED && one_pending) {
+                last_action = now;
+                one_pending = false;
+                if (now - one_pressed_at >= pdMS_TO_TICKS(700)) unread = false;
+                else page = (page + 1U) % 3U;
+                change = true;
             }
-            change = true;
+        } else if (mode == PANEL_TWO_BUTTONS) {
+            bool next_press = button_event(&next, PIN_NEXT) == BUTTON_PRESSED;
+            bool ack_press = button_event(&acknowledge, PIN_ACK) == BUTTON_PRESSED;
+            if (next_press || ack_press) {
+                last_action = now;
+                if (!lit) {
+                    gpio_set_level(PIN_BACKLIGHT, 1);
+                    lit = true;
+                } else {
+                    if (next_press) page = (page + 1U) % 3U;
+                    if (ack_press) unread = false;
+                }
+                change = true;
+            }
         }
         if (now - last_check >= pdMS_TO_TICKS(1000)) {
             panel_sample updated = read_status();
@@ -207,7 +247,8 @@ static void task(void *unused)
             current = updated;
             last_check = now;
         }
-        if (lit && now - last_action >= pdMS_TO_TICKS(60000)) {
+        if (mode != PANEL_DISPLAY_ONLY && lit && now - last_action >= pdMS_TO_TICKS(60000)) {
+            one_pending = false;
             gpio_set_level(PIN_BACKLIGHT, 0);
             lit = false;
         }
@@ -217,12 +258,14 @@ static void task(void *unused)
             vTaskDelete(NULL);
             return;
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(mode == PANEL_DISPLAY_ONLY ? 100 : 20));
     }
 }
 
-void panel_start(const char *title, const char *stat_label, panel_read_status sample)
+void panel_start(panel_mode selected, const char *title, const char *stat_label, panel_read_status sample)
 {
+    if (selected < PANEL_DISPLAY_ONLY || selected > PANEL_TWO_BUTTONS) return;
+    mode = selected;
     product = title;
     stat = stat_label;
     read_status = sample;

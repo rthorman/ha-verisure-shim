@@ -94,10 +94,30 @@ installation. Alarm disarming and door-lock control have no route.
 
 ## Optional local display
 
-Set `"display": true` during USB provisioning. Use the Waveshare **18366**
-2.4-inch ILI9341 SPI module and two normally open momentary buttons. The
-module comes with an eight-wire harness. For a bare DevKit, also account for
-the GPIO headers or an equivalent harness connection.
+Use `panelctl.py` from the artifact directory to check or change the panel
+mode over USB. Use the same command on the separate Mail Lab board.
+
+```sh
+python panelctl.py --port /dev/ttyACM0
+python panelctl.py --port /dev/ttyACM0 display-only
+```
+
+The saved mode takes effect at the next boot. Saving it does not restart
+the board or change Verisure enrollment. Fresh boards default to
+`headless`. An existing Verisure configuration with `"display": true`
+starts in `two-buttons` until a USB preference is saved.
+
+| Mode | Hardware and behavior |
+| --- | --- |
+| `headless` | Leave the display and buttons disconnected. The firmware leaves their pins alone. |
+| `display-only` | Connect the display only. One always-on dashboard shows service, stats, and notices. |
+| `one-button` | Connect the display and GPIO20 button. Tap to change pages. Hold for about a second to acknowledge a notice. |
+| `two-buttons` | Connect the display and both buttons. Next changes pages. Acknowledge clears the local notice marker. |
+
+With either button mode, the first press after the backlight times out
+wakes the screen. Use the Waveshare **18366** 2.4-inch ILI9341 SPI module.
+It comes with an eight-wire harness. Add GPIO headers or an equivalent
+connection for a bare DevKit. Use normally open momentary switches.
 
 | Signal | Olimex connection |
 | --- | --- |
@@ -111,9 +131,7 @@ the GPIO headers or an equivalent harness connection.
 | Next button | GPIO20 to GND |
 | Acknowledge button | GPIO21 to GND |
 
-Next cycles through Service, Stats, and Notices. Acknowledge clears the
-local notice marker. Either button wakes the screen after it goes dark.
-Buttons do not control the alarm, plugs, account, or firmware. The panel
+Button actions affect the local panel only. The panel
 shows service health, installation counts, and aggregate checks. It has no
 alarm state or account details.
 [Waveshare connector and specifications](https://www.waveshare.com/wiki/2.4inch_LCD_Module)
