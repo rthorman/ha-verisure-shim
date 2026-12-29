@@ -21,7 +21,10 @@ Live write testing to date covers **one Swedish Verisure installation**. Home
 Assistant read status, switched explicitly authorized plugs, and confirmed one
 Away arm via the PIN prompt with an account that had arming permission.
 
-The custom integration requires a separately installed Verisure Shim service.
+Install [Verisure Shim from the Home Assistant Marketplace](https://my.home-assistant.io/redirect/marketplace_repository/?owner=rthorman&repository=ha-verisure-shim&category=integration).
+The integration requires a separately installed Verisure Shim service.
+The Debian shim and the wired Olimex development firmware share the v1
+interface. The P4 port has only been tested with simulated provider responses.
 CI runs the integration tests on Home Assistant Core 2026.11.0 and 2026.12.2.
 
 ## Backups and restore

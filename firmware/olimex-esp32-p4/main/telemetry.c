@@ -70,21 +70,35 @@ static bool device_key(char key[25], const char *installation, const char *group
     return true;
 }
 
-static void display_name(char output[81], const char *source)
+/* Keep the 80-character HA limit without splitting a UTF-8 name or
+   forwarding malformed bytes that would make the whole snapshot unreadable. */
+#define NAME_BYTES (80 * 4 + 1)
+
+static void display_name(char output[NAME_BYTES], const char *source)
 {
-    size_t pos = 0;
+    size_t pos = 0, characters = 0;
     bool separator = false;
-    for (const unsigned char *p = (const unsigned char *)source; p && *p && pos < 80;) {
+    for (const unsigned char *p = (const unsigned char *)source; p && *p && characters < 80;) {
         if (isspace(*p)) {
             separator = pos > 0;
             ++p;
             continue;
         }
+        if (*p < 0x20 || *p == 0x7f || (*p >= 0x80 && *p < 0xc2) || *p > 0xf4) break;
         size_t width = *p < 0x80 ? 1 : *p < 0xe0 ? 2 : *p < 0xf0 ? 3 : 4;
-        if (pos + width + separator > 80 || memchr(p, 0, width) != NULL) break;
+        if (characters + 1 + separator > 80) break;
+        for (size_t i = 1; i < width; ++i) {
+            if ((p[i] & 0xc0) != 0x80) {
+                output[pos] = 0;
+                return;
+            }
+        }
+        if ((*p == 0xe0 && p[1] < 0xa0) || (*p == 0xed && p[1] >= 0xa0) ||
+            (*p == 0xf0 && p[1] < 0x90) || (*p == 0xf4 && p[1] >= 0x90)) break;
         if (separator) output[pos++] = ' ';
         memcpy(output + pos, p, width);
         pos += width;
+        characters += 1 + separator;
         p += width;
         separator = false;
     }
@@ -157,8 +171,9 @@ static void project_row(cJSON *readings, const cJSON *row, const char *installat
 {
     const cJSON *device = field(row, "device");
     const char *id = source == BROADBAND ? "panel-broadband" : text(device, "deviceLabel");
-    char key[25], name[81];
-    if (!id || !*id || strlen(id) > 128 || !device_key(key, installation, group, id)) return;
+    char key[25], name[NAME_BYTES];
+    if (!id || strlen(id) > 128 || !id[strspn(id, " \t\r\n\v\f")] ||
+        !device_key(key, installation, group, id)) return;
     if (source == BROADBAND) {
         strcpy(name, "Verisure panel");
     } else {
@@ -180,9 +195,10 @@ static void project_row(cJSON *readings, const cJSON *row, const char *installat
         }
         break;
     case CONTACT: {
-        const char *type = text(row, "type");
-        const char *kind = type && !strcasecmp(type, "DOOR") ? "door" :
-                           type && !strcasecmp(type, "WINDOW") ? "window" : "opening";
+        char type[NAME_BYTES];
+        display_name(type, text(row, "type"));
+        const char *kind = !strcasecmp(type, "DOOR") ? "door" :
+                           !strcasecmp(type, "WINDOW") ? "window" : "opening";
         reading(readings, key, name, kind, contact(text(row, "state"), false), now,
                 timestamp(text(row, "reportTime")));
         break;
@@ -207,25 +223,82 @@ static void project_row(cJSON *readings, const cJSON *row, const char *installat
     }
 }
 
-cJSON *telemetry_project(const char *installation, const cJSON *data, int64_t now)
+static bool valid_group(feed source, const cJSON *rows)
 {
-    if (!cJSON_IsObject(data)) return NULL;
+    if (source == BROADBAND) return cJSON_IsObject(rows);
+    if (!cJSON_IsArray(rows)) return false;
+    size_t count = 0;
+    const cJSON *row;
+    cJSON_ArrayForEach(row, rows) {
+        if (!cJSON_IsObject(row) || ++count > 64) return false;
+    }
+    return true;
+}
+
+static void invalidate_group(cJSON *readings)
+{
+    static const char *const fields[] = {"value", "observed_at", "reported_at"};
+    cJSON *entry;
+    cJSON_ArrayForEach(entry, readings) {
+        if (!cJSON_IsObject(entry)) continue;
+        for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); ++i) {
+            cJSON_DeleteItemFromObjectCaseSensitive(entry, fields[i]);
+            cJSON_AddNullToObject(entry, fields[i]);
+        }
+    }
+}
+
+void telemetry_refresh(telemetry_cache *cache, const char *installation, const cJSON *data, int64_t now)
+{
     static const char *const groups[] = {"climates", "doorWindows", "smartLocks", "broadband", "cameras"};
-    cJSON *readings = cJSON_CreateObject();
+    _Static_assert(sizeof(groups) / sizeof(*groups) == sizeof(cache->groups) / sizeof(*cache->groups),
+                   "Telemetry cache must have a slot for each group");
     for (unsigned source = 0; source < sizeof(groups) / sizeof(*groups); ++source) {
         const char *group = groups[source];
         const cJSON *rows = field(data, group);
+        if (!valid_group(source, rows)) {
+            invalidate_group(cache->groups[source]);
+            continue;
+        }
+        cJSON_Delete(cache->groups[source]);
+        cJSON *readings = cache->groups[source] = cJSON_CreateObject();
+        if (!readings) continue;
         if (source == BROADBAND) {
-            if (cJSON_IsObject(rows)) project_row(readings, rows, installation, group, source, 1, now);
-        } else if (cJSON_IsArray(rows)) {
+            project_row(readings, rows, installation, group, source, 1, now);
+        } else {
             const cJSON *row;
             size_t position = 0;
             cJSON_ArrayForEach(row, rows) {
-                ++position;
-                if (position > 64) break;
-                if (cJSON_IsObject(row)) project_row(readings, row, installation, group, source, position, now);
+                project_row(readings, row, installation, group, source, ++position, now);
+            }
+        }
+    }
+}
+
+cJSON *telemetry_current(const telemetry_cache *cache)
+{
+    cJSON *readings = cJSON_CreateObject();
+    if (!readings) return NULL;
+    for (size_t i = 0; i < sizeof(cache->groups) / sizeof(*cache->groups); ++i) {
+        const cJSON *entry;
+        cJSON_ArrayForEach(entry, cache->groups[i]) {
+            /* A duplicate identity was marked null during projection. */
+            if (!cJSON_IsObject(entry)) continue;
+            cJSON *copy = cJSON_Duplicate(entry, true);
+            if (!cJSON_AddItemToObject(readings, entry->string, copy)) {
+                cJSON_Delete(copy);
+                cJSON_Delete(readings);
+                return NULL;
             }
         }
     }
     return readings;
+}
+
+void telemetry_destroy(telemetry_cache *cache)
+{
+    for (size_t i = 0; i < sizeof(cache->groups) / sizeof(*cache->groups); ++i) {
+        cJSON_Delete(cache->groups[i]);
+    }
+    *cache = (telemetry_cache){0};
 }

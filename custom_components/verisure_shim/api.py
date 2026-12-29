@@ -40,10 +40,14 @@ REASONS = {
     "verisure_enrollment_required": "unavailable",
     "verisure_authentication_failed": "unavailable",
     "command_state_unavailable": "unavailable",
+    "incomplete_request": "unavailable",
+    "internal_error": "unavailable",
     "plug_unavailable": "unavailable",
     "plug_state_unknown": "unavailable",
     "alarm_state_unknown": "unavailable",
     "verisure_response_invalid": "unavailable",
+    "verisure_response_too_large": "unavailable",
+    "verisure_http_error": "unavailable",
     "command_unconfirmed": "unconfirmed",
     "arm_command_unconfirmed": "unconfirmed",
     "plug_command_unconfirmed": "unconfirmed",
@@ -332,7 +336,14 @@ class ShimClient:
                 if response.status == 404:
                     raise ShimError("unknown_route" if writing else "protocol_mismatch")
                 if isinstance(reason, str) and reason in REASONS:
-                    raise ShimError(reason, delay, before_write=writing and payload.get("before_write") is True)
+                    before_write = writing and payload.get("before_write") is True
+                    # Older shims also used verisure_backoff for throttling
+                    # after submission. Do not retain the old switch state.
+                    if writing and not before_write and reason in (
+                        "verisure_backoff", "incomplete_request", "internal_error",
+                    ):
+                        raise ShimError("command_unconfirmed", delay)
+                    raise ShimError(reason, delay, before_write=before_write)
                 if response.status in (429, 503) and not writing:
                     raise ShimError("busy", delay or 30)
                 raise ShimError(

@@ -92,6 +92,42 @@ Validate write authorization, interrupted commands, and vendor readback
 with a dedicated test installation before enabling writes in a live
 installation. Alarm disarming and door-lock control have no route.
 
+## Availability and command handling
+
+The authenticated v1 capabilities include the running shim version. The
+service staggers site snapshots across each minute. It budgets a short retry
+for a temporary batch failure when the next site and session refresh permit
+it. Repeated failures slow polling across the account. Optional sensor reads
+run separately every 45 seconds. A missing sensor feed retains its identities
+with empty values. The P4 accepts up to 64 rows per sensor feed.
+
+The listener serves cached state during live requests. Temporary alarm or
+plug read failures preserve the last verified observation for at most 90
+seconds from its original timestamp and disable affected writes. A provider
+cooldown suspends writes across all sites. A busy local worker returns
+`busy` without imposing a provider cooldown.
+
+One command across the account may wait up to eight seconds for a read.
+The wait counts toward a 27-second plug or 15-second arming submission limit.
+Transient plug preflight errors can trigger a device-filtered read and a
+final full inventory read. Only reads may fail over between origins. A
+plug must match its approved ID, type, location and explicit safe flag
+again at confirmation. Arming requires transaction and final-state checks.
+
+The firmware checks client connectivity before submitting, including after
+the durable NVS write. A TCP disconnect visible at that point cancels the
+command. It cannot detect every network interruption immediately. Each
+connection carries one live command. The worker finishes reconciliation
+after submission even if Home Assistant leaves. A lost or throttled response
+can mean the action happened. Check the device before taking further action.
+An uncertain command requires a two-minute quiet period and a new qualified
+read before another write. Journal cleanup must succeed.
+
+When upgrading ESP-IDF, recheck the HTTP server's private header layout in
+`main/main.c`. The pinned 5.5.5 API exposes only the first matching header
+through its public getter. The shim inspects the full parsed list to reject
+duplicates, including ambiguous PIN and policy revision headers.
+
 ## Optional local display
 
 Use `panelctl.py` from the artifact directory to check or change the panel
@@ -144,4 +180,7 @@ freshness, and durable-write reconciliation with a simulated Verisure provider.
 Home Assistant's real API client consumes the resulting firmware payloads
 through a localhost HTTPS fixture. This covers the application protocol and
 leaves Ethernet, on-device HTTP transport, USB, display wiring and eFuse
-checks for the physical bench run.
+checks for the physical bench run. On hardware, also check that a
+parallel cache request succeeds during the longest cloud command, verify
+disconnect handling during a write to NVS, and test recovery across a power
+cycle using a dedicated test load.

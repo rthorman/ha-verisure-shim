@@ -26,6 +26,7 @@ typedef struct {
     unsigned origin;
     cloud_cookie *captured;
     bool failed;
+    bool too_large;
 } transfer;
 
 static bool cookie_string(const char *text, bool name)
@@ -85,6 +86,22 @@ static void set_cookie(transfer *state, const char *header)
     else if (candidate.value[0]) state->failed = true;
 }
 
+static unsigned retry_after(const char *value)
+{
+    /* Zero is reserved for absent or invalid Retry-After headers. */
+    if (*value && strlen(value) <= 9 && !value[strspn(value, "0123456789")]) {
+        unsigned seconds = (unsigned)strtoul(value, NULL, 10);
+        return seconds ? seconds : 1;
+    }
+    /* The board keeps its local clock in UTC. Handle IMF-fixdate headers. */
+    struct tm when = {0};
+    const char *end = strptime(value, "%a, %d %b %Y %H:%M:%S GMT", &when);
+    if (!end || *end) return 0;
+    int64_t seconds = mktime(&when) - time(NULL);
+    if (seconds <= 0) return 1;
+    return seconds > 999999999 ? 999999999 : (unsigned)seconds;
+}
+
 static esp_err_t on_event(esp_http_client_event_t *event)
 {
     transfer *state = event->user_data;
@@ -92,20 +109,18 @@ static esp_err_t on_event(esp_http_client_event_t *event)
         if (state->captured && !strcasecmp(event->header_key, "Set-Cookie")) {
             set_cookie(state, event->header_value);
         } else if (!strcasecmp(event->header_key, "Retry-After")) {
-            const char *value = event->header_value;
-            if (*value && strlen(value) <= 9 && !value[strspn(value, "0123456789")]) {
-                state->response.retry_after = (unsigned)strtoul(value, NULL, 10);
-            }
+            state->response.retry_after = retry_after(event->header_value);
         } else if (!strcasecmp(event->header_key, "Content-Encoding") &&
                    strcasecmp(event->header_value, "identity")) {
             state->failed = true;
         }
     } else if (event->event_id == HTTP_EVENT_ON_DATA) {
         size_t needed = state->length + (size_t)event->data_len + 1;
-        if (needed > MAX_REPLY + 1) state->failed = true;
+        if (needed > MAX_REPLY + 1) state->failed = state->too_large = true;
         if (!state->failed && needed > state->capacity) {
             size_t capacity = state->capacity ? state->capacity * 2 : 2048;
             if (capacity < needed) capacity = needed;
+            if (capacity > MAX_REPLY + 1) capacity = MAX_REPLY + 1;
             char *enlarged = realloc(state->response.body, capacity);
             if (!enlarged) state->failed = true;
             else {
@@ -141,10 +156,25 @@ static char *cookie_header(board_transport *transport, unsigned origin, cookie_f
     return header;
 }
 
+static int timeout_ms(int64_t deadline, int cap)
+{
+    int64_t left = deadline - esp_timer_get_time() / 1000;
+    return left <= 0 ? 0 : left < cap ? (int)left : cap;
+}
+
+static bool limit_socket(esp_http_client_handle_t client, int64_t deadline, int cap)
+{
+    int timeout = timeout_ms(deadline, cap);
+    return timeout && esp_http_client_set_timeout_ms(client, timeout) == ESP_OK;
+}
+
 static cloud_response request(void *context, unsigned origin, const char *path, bool post,
-                              bool credentials, cookie_filter filter, bool capture, const char *json)
+                              bool credentials, cookie_filter filter, bool capture, const char *json,
+                              int64_t deadline_ms)
 {
     board_transport *transport = context;
+    int timeout = timeout_ms(deadline_ms, 5000);
+    if (!timeout) return (cloud_response){0};
     char url[128];
     snprintf(url, sizeof(url), "%s%s", origins[origin], path);
     char *cookies = cookie_header(transport, origin, filter);
@@ -158,7 +188,7 @@ static cloud_response request(void *context, unsigned origin, const char *path, 
         .auth_type = credentials ? HTTP_AUTH_TYPE_BASIC : HTTP_AUTH_TYPE_NONE,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .disable_auto_redirect = true, .max_authorization_retries = -1,
-        .timeout_ms = 5000, .event_handler = on_event, .user_data = &state,
+        .timeout_ms = timeout, .event_handler = on_event, .user_data = &state,
     };
     esp_http_client_handle_t client = esp_http_client_init(&options);
     if (client) {
@@ -168,35 +198,39 @@ static cloud_response request(void *context, unsigned origin, const char *path, 
         if (*cookies) setup |= esp_http_client_set_header(client, "Cookie", cookies);
         int length = json ? (int)strlen(json) : 0;
         if (json) setup |= esp_http_client_set_header(client, "Content-Type", "application/json");
-        int64_t deadline = esp_timer_get_time() + 12000000;
-        /* Use a single request. The high-level perform API handles HTTP 401
-           internally and can discard the status or resend authentication. */
+        /* The high-level perform API can resend authentication. Use one
+           open/write sequence, with the remaining budget at each step. */
         bool opened = setup == ESP_OK && esp_http_client_open(client, length) == ESP_OK;
-        bool sent = opened && (!length || esp_http_client_write(client, json, length) == length);
-        int64_t expected = sent ? esp_http_client_fetch_headers(client) : -1;
-        if (expected >= 0 && expected <= MAX_REPLY && !state.failed) {
+        bool sent = opened && (!length || (limit_socket(client, deadline_ms, 5000) &&
+                                           esp_http_client_write(client, json, length) == length));
+        int64_t expected = sent && limit_socket(client, deadline_ms, 15000) ?
+                           esp_http_client_fetch_headers(client) : -1;
+        if (expected >= 0) {
             int status = esp_http_client_get_status_code(client);
-            if (status == 401 || status == 403 || status == 429 || (status == 503 && state.response.retry_after)) {
+            if (status == 429 || (status == 503 && state.response.retry_after)) {
                 state.response.status = status;
+            } else if (expected > MAX_REPLY || state.too_large) {
+                state.response.status = CLOUD_TOO_LARGE;
             } else {
                 char drain[64];
                 while (!state.failed && !esp_http_client_is_complete_data_received(client)) {
-                    int64_t remaining = deadline - esp_timer_get_time();
-                    if (remaining <= 0) break;
-                    int timeout = remaining < 2000000 ? (int)(remaining / 1000) + 1 : 2000;
-                    if (esp_http_client_set_timeout_ms(client, timeout) != ESP_OK ||
+                    if (!limit_socket(client, deadline_ms, 2000) ||
                         esp_http_client_read(client, drain, sizeof(drain)) <= 0) break;
                 }
-                if (!state.failed && esp_timer_get_time() <= deadline &&
-                    esp_http_client_is_complete_data_received(client) &&
-                    (!state.response.body || !memchr(state.response.body, 0, state.length))) {
+                if (state.too_large) state.response.status = CLOUD_TOO_LARGE;
+                else if (state.failed || (state.response.body && memchr(state.response.body, 0, state.length))) {
+                    state.response.status = CLOUD_INVALID;
+                } else if (timeout_ms(deadline_ms, 1) && esp_http_client_is_complete_data_received(client)) {
                     state.response.status = status;
+                } else if (status >= 300 && status < 500) {
+                    /* A truncated denial cannot prove rejection or justify failover. */
+                    state.response.status = CLOUD_INVALID;
                 }
             }
         }
-        if (!state.response.status) {
+        if (state.response.status <= 0) {
             free(state.response.body);
-            state.response = (cloud_response){0};
+            state.response.body = NULL;
         }
         esp_http_client_cleanup(client);
     }

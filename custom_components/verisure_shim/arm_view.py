@@ -51,6 +51,8 @@ class ArmView(HomeAssistantView):
         pin = payload.get("pin") if isinstance(payload, dict) else None
         if not isinstance(pin, str) or not re.fullmatch(r"[0-9]{4,8}", pin):
             return reply("Enter a 4–8 digit alarm PIN.", 400)
+        if coordinator.data is None or coordinator.data.capabilities != data.capabilities:
+            return reply("The alarm policy changed. Check the current alarm settings.", 409)
         try:
             await coordinator.run_command(None, "arm", Context(user_id=user.id), pin=pin)
         except HomeAssistantError as error:

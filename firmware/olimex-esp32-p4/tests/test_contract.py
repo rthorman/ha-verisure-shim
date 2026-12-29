@@ -16,6 +16,7 @@ import time
 import aiohttp
 
 from custom_components.verisure_shim.api import ShimClient, tls_context
+from shim import __version__
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -81,6 +82,7 @@ def main():
         b"Bearer " + b"a" * 43, json.dumps(data, separators=(",", ":")).encode(), hashlib.sha256,
     ).hexdigest()
     assert caps["policy_revision"] == revision
+    assert caps["server_version"] == __version__
     assert stale["alarm"]["availability"] == "unavailable"
     assert stale["plugs"]["office"]["availability"] == "unavailable"
     snapshot["alarm"]["observed_at"] = snapshot["plugs"]["office"]["observed_at"] = time.time()

@@ -5,6 +5,9 @@
 
 typedef enum { COOKIE_ALL, COOKIE_REFRESH, COOKIE_TRUST, COOKIE_NONE } cookie_filter;
 
+/* Zero is a transport failure. Negative values are permanent response errors. */
+enum { CLOUD_INVALID = -1, CLOUD_TOO_LARGE = -2 };
+
 typedef struct {
     int status;
     unsigned retry_after;
@@ -14,7 +17,8 @@ typedef struct {
 typedef struct {
     void *context;
     cloud_response (*request)(void *context, unsigned origin, const char *path, bool post,
-                              bool credentials, cookie_filter filter, bool capture, const char *json);
+                              bool credentials, cookie_filter filter, bool capture, const char *json,
+                              int64_t deadline_ms);
     bool (*stage)(void *context, bool enroll);
     bool (*finish)(void *context, bool commit);
     int64_t (*clock)(void *context);
@@ -51,8 +55,20 @@ typedef struct {
     approved_device approvals[MAX_PLUGS];
 } verisure_site;
 
+/* Absolute monotonic deadlines include time spent waiting for the account.
+   connected is checked until submission. A submitted write always reconciles. */
+typedef struct {
+    int64_t deadline_ms;
+    bool (*connected)(void *context);
+    void *context;
+    void (*on_submit)(void *context);
+} command_window;
+
 shim_error verisure_enroll(cloud_account *account, const char *code);
 shim_error verisure_poll(verisure_site *site, shim_snapshot *snapshot);
+shim_error verisure_poll_budget(verisure_site *site, shim_snapshot *snapshot, unsigned budget_ms);
+shim_error verisure_execute_window(verisure_site *site, shim_request request, const char *pin,
+                                   cJSON **result, bool *submitted, const command_window *window);
 shim_error verisure_execute(verisure_site *site, shim_request request, const char *pin,
                             cJSON **result, bool *submitted);
 cJSON *verisure_telemetry(verisure_site *site);
