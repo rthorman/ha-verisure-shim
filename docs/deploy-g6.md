@@ -108,19 +108,37 @@ drop-ins for locally configured limits.
 
 ## Check polling after rollout
 
-The status worker submits one read-only batch per minute per installation. A
-batch has a 15-second read timeout and shares a 25-second budget across known
-Verisure origins. Each new attempt uses the remaining budget. A socket read
-already in progress can finish or reach its timeout after that deadline. Rate
-limits pause queued polls for both sites. The pause starts at one minute,
-backs off up to 15 minutes on repeated limits, and honors longer provider
-`Retry-After` values. Write checks and optional telemetry use the same
-single-flight account lock.
+The status worker schedules a read-only batch once per minute per installation.
+A batch has a 15-second read timeout and shares a 25-second budget across known
+Verisure origins, reserving part of the budget for the alternate origin. A
+socket read already in progress can finish or reach its timeout after the
+deadline. An isolated transient batch failure can get one short read retry
+before the next scheduled batch. Consecutive connectivity failures delay the
+next polls. Rate limits pause polling across the account. The pause starts at
+one minute, backs off up to 15 minutes on repeated limits, and honors longer
+provider `Retry-After` values. Write checks and optional telemetry use the same
+account lock.
 
 Poll warning logs identify the site, the affected feed or batch, the failure
 category, the elapsed time and the age of the last available observation.
 Debug logs include successful poll durations. Only the projected local
 observations are retained in the status cache.
+
+Read the service's own journal namespace when investigating provider timeouts
+or plug command failures.
+
+```bash
+sudo journalctl --namespace=verisure-shim -u verisure-shim.service --since=-30min
+```
+
+For a slow command compare `wait_ms` (request handling and account wait),
+`preflight_ms` (including session refresh and journal flush), `mutation_ms`,
+`confirm_ms` and `elapsed_ms`. The two provider write timings appear only
+when the worker reached submission. Plug read warnings include the read
+attempt, query type and duration. A `submission_deadline` or
+`client_disconnect` during preflight ends the command before submission.
+After an uncertain outcome wait for a fresh observation and reconciliation.
+Never replay a write from a log entry.
 
 Compare one full day on each version, outside the network rebuild and under
 similar network conditions. Use one version at a time for the account. For

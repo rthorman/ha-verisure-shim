@@ -5,7 +5,7 @@ import math
 from datetime import datetime
 from time import monotonic, time
 
-from .upstream import CommandError
+from .cloud import QUERY_BUDGET, CommandError, read_error
 
 QUERY = """query ShimTelemetry($giid: String!) {
   installation(giid: $giid) {
@@ -99,18 +99,20 @@ class Telemetry:
     def refresh(self, account):
         if monotonic() >= self.next_poll:
             try:
-                reply = account.run(lambda: account.session.request({
+                replies, delay = account.run(lambda: account.session.read_operations({
                     "operationName": "ShimTelemetry",
                     "variables": {"giid": self.installation},
                     "query": QUERY,
-                }))
-                if isinstance(reply, list) and len(reply) == 1:
-                    reply = reply[0]
+                }, budget=QUERY_BUDGET))
+                reply = replies[0]
+                if read_error(reply) == "verisure_backoff":
+                    account.defer_snapshot(CommandError(503, "verisure_backoff", delay))
                 data = reply.get("data") if isinstance(reply, dict) else None
                 data = data.get("installation") if isinstance(data, dict) else None
                 # A partially denied query can still contain other valid feeds.
                 self.update(data if isinstance(data, dict) else {}, time())
-            except CommandError:
+            except CommandError as error:
+                account.defer_snapshot(error)
                 self.update({}, time())
             finally:
                 self.next_poll = monotonic() + POLL_INTERVAL

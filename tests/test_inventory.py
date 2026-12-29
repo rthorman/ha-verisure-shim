@@ -5,9 +5,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from shim.__main__ import App, PlugPolicy
+from shim.config import PlugPolicy
+from shim.service import App
 from shim.operator import InventoryReview, request_review, serve_review
-from shim.upstream import CommandError, Verisure
+from shim.cloud import CommandError
+from shim.upstream import Verisure
 
 
 def configured():
@@ -79,7 +81,7 @@ class InventoryTests(unittest.TestCase):
                 ]}}},
             ]
 
-        backend.session.read_snapshot.side_effect = [
+        backend.session.read_operations.side_effect = [
             (batch("provider-a", "new-plug"), None), (batch("replacement"), None),
         ]
         backend.run = lambda action: action()

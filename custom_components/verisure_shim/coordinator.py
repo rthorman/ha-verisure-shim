@@ -23,6 +23,14 @@ MESSAGES = {
     "unavailable": "The shim or a current observation is unavailable.",
     "unconfirmed": "The command may have been sent. Its outcome is unconfirmed.",
 }
+REASON_MESSAGES = {
+    "command_state_unavailable": "The shim could not save the command safely.",
+    "connection_failed": "Home Assistant could not connect to the shim.",
+    "verisure_unavailable": "Verisure's service is temporarily unavailable.",
+    "verisure_backoff": "The shim is waiting before contacting Verisure again.",
+    "verisure_authentication_failed": "The shim could not authenticate with Verisure.",
+    "observation_required": "A current observation is required before this action.",
+}
 
 
 @dataclass(frozen=True)
@@ -44,18 +52,31 @@ class Coordinator(DataUpdateCoordinator[Data]):
         self.client = client
         self.entry = entry
         self._lock = asyncio.Lock()
-        self._blocked_until = 0.0
+        self._poll_blocked_until = 0.0
+        self._command_blocked_until = 0.0
         self._cooldown_until: dict[str | None, float] = {}
         self._poll_failures = 0
-        self._needs_observation = set()
+        self._needs_observation = {}
         self.failures = {}
 
-    def _defer(self, delay):
-        self._blocked_until = max(self._blocked_until, monotonic() + delay)
+    def _defer_poll(self, delay):
+        self._poll_blocked_until = max(self._poll_blocked_until, monotonic() + delay)
+
+    def _defer_commands(self, delay):
+        self._command_blocked_until = max(self._command_blocked_until, monotonic() + delay)
+
+    def _require_new_observation(self, alias):
+        recent = self.data.snapshot.observation(alias) if self.data is not None else None
+        self._needs_observation[alias] = recent.observed_at if recent and recent.observed_at else 0
+
+    def _refresh_after_command(self):
+        if self.entry.state is ConfigEntryState.LOADED and getattr(self.entry, "runtime_data", None) is self:
+            self.entry.async_create_background_task(self.hass, self.async_request_refresh(),
+                                                    "Verisure shim command refresh")
 
     async def _async_update_data(self):
         async with self._lock:
-            if (remaining := self._blocked_until - monotonic()) > 0:
+            if (remaining := self._poll_blocked_until - monotonic()) > 0:
                 raise UpdateFailed(
                     "Waiting for the shim's retry interval", retry_after=remaining
                 )
@@ -70,20 +91,24 @@ class Coordinator(DataUpdateCoordinator[Data]):
                     error.retry_after or 0,
                     min(30 * 2 ** (self._poll_failures - 1), 300),
                 )
-                self._defer(retry)
+                self._defer_poll(retry)
                 raise UpdateFailed(
                     f"Shim read failed ({error.reason})", retry_after=retry
                 ) from None
             self._poll_failures = 0
             self.update_interval = timedelta(seconds=10 if capabilities.cached_state else 30)
             if snapshot.retry_after:
-                self._defer(snapshot.retry_after)
+                self._defer_commands(snapshot.retry_after)
+                if not capabilities.cached_state:
+                    self._defer_poll(snapshot.retry_after)
             self._needs_observation = {
-                alias
-                for alias in self._needs_observation
+                alias: stamp
+                for alias, stamp in self._needs_observation.items()
                 if (item := snapshot.observation(alias)) is None
                 or not item.fresh
                 or item.availability != "available"
+                or not item.write_ready
+                or item.observed_at <= stamp
             }
             return Data(capabilities, snapshot, monotonic())
 
@@ -96,7 +121,7 @@ class Coordinator(DataUpdateCoordinator[Data]):
         )
 
     def observed(self, alias):
-        if not self.policy_current:
+        if not self.policy_current or alias in self._needs_observation:
             return None
         item = self.data.snapshot.observation(alias)
         return item if item and item.fresh else None
@@ -126,13 +151,10 @@ class Coordinator(DataUpdateCoordinator[Data]):
         now = monotonic()
         if now < self._cooldown_until.get(alias, 0):
             return "arm_cooldown" if alias is None else "plug_cooldown"
+        if now < self._command_blocked_until:
+            return "verisure_backoff"
         item = self.observed(alias)
-        if (
-            now < self._blocked_until
-            or alias in self._needs_observation
-            or item is None
-            or item.availability != "available"
-        ):
+        if item is None or item.availability != "available":
             return "observation_required"
         if not item.write_ready:
             return "observation_required" if alias is None else "plug_write_not_ready"
@@ -155,6 +177,8 @@ class Coordinator(DataUpdateCoordinator[Data]):
             "reason": error.reason,
             "timestamp": datetime.now(UTC).isoformat(),
         }
+        if error.before_write:
+            details["before_write"] = True
         self.failures[alias] = details
         self.hass.bus.async_fire(EVENT, details, context=context)
         self.async_update_listeners()
@@ -175,18 +199,20 @@ class Coordinator(DataUpdateCoordinator[Data]):
                 confirmed = await self.client.command(caps, alias, action, pin=pin)
             except asyncio.CancelledError:
                 if dispatched:
-                    self._needs_observation.add(alias)
+                    self._require_new_observation(alias)
                     self._fail(alias, action, ShimError("command_unconfirmed"), context)
-                    self.hass.async_create_task(self.async_request_refresh())
+                    self._refresh_after_command()
                 raise
             except ShimError as error:
                 if error.retry_after:
                     if error.category == "cooldown":
                         self._cooldown_until[alias] = monotonic() + error.retry_after
-                    else:
-                        self._defer(error.retry_after)
-                if error.category == "unconfirmed":
-                    self._needs_observation.add(alias)
+                    elif error.category != "busy":
+                        self._defer_commands(error.retry_after)
+                        if self.data is None or not self.data.capabilities.cached_state:
+                            self._defer_poll(error.retry_after)
+                if error.category == "unconfirmed" and not error.before_write:
+                    self._require_new_observation(alias)
                 if error.reason in (
                     "unknown_route",
                     "unauthorized",
@@ -198,8 +224,9 @@ class Coordinator(DataUpdateCoordinator[Data]):
                     )
                 self._fail(alias, action, error, context)
                 # The coordinator debounces this read. Never retry a write.
-                self.hass.async_create_task(self.async_request_refresh())
-                raise HomeAssistantError(MESSAGES[error.category]) from None
+                self._refresh_after_command()
+                message = REASON_MESSAGES.get(error.reason, MESSAGES[error.category])
+                raise HomeAssistantError(message) from None
             current = self.data.snapshot
             # A reported write success includes a server read-back. The policy
             # freshness deadline is independent and remains unchanged.
@@ -209,4 +236,4 @@ class Coordinator(DataUpdateCoordinator[Data]):
             else:
                 current = replace(current, plugs={**current.plugs, alias: item})
             self.async_set_updated_data(replace(self.data, snapshot=current))
-            self.hass.async_create_task(self.async_request_refresh())
+            self._refresh_after_command()
