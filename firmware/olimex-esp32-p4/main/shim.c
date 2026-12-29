@@ -224,9 +224,13 @@ void shim_revision(const shim_policy *policy, char revision[REVISION_SIZE])
 {
     revision[0] = 0;
     cJSON *description = cJSON_CreateArray();
-    cJSON_AddItemToArray(description, cJSON_CreateString(policy->installation));
-    cJSON_AddItemToArray(description, cJSON_CreateBool(policy->arm));
-    cJSON_AddItemToArray(description, cJSON_CreateString(policy->arm_mode));
+    if (!description ||
+        !cJSON_AddItemToArray(description, cJSON_CreateString(policy->installation)) ||
+        !cJSON_AddItemToArray(description, cJSON_CreateBool(policy->arm)) ||
+        !cJSON_AddItemToArray(description, cJSON_CreateString(policy->arm_mode))) {
+        cJSON_Delete(description);
+        return;
+    }
     cJSON *plugs = cJSON_CreateArray();
     if (!cJSON_AddItemToArray(description, plugs)) {
         cJSON_Delete(plugs);
@@ -250,8 +254,10 @@ void shim_revision(const shim_policy *policy, char revision[REVISION_SIZE])
             return;
         }
     }
-    if (policy->prompt_pin) {
-        cJSON_AddItemToArray(description, cJSON_CreateString("arm_pin_from_request"));
+    if (policy->prompt_pin &&
+        !cJSON_AddItemToArray(description, cJSON_CreateString("arm_pin_from_request"))) {
+        cJSON_Delete(description);
+        return;
     }
     char *serialized = cJSON_PrintUnformatted(description);
     cJSON_Delete(description);
@@ -334,6 +340,7 @@ cJSON *shim_capabilities(const shim_policy *policy, const char *revision)
 {
     cJSON *value = cJSON_CreateObject();
     cJSON_AddNumberToObject(value, "version", 1);
+    cJSON_AddStringToObject(value, "server_version", SHIM_VERSION);
     cJSON_AddBoolToObject(value, "cached_state", true);
     cJSON_AddStringToObject(value, "policy_revision", revision);
     cJSON *alarm = cJSON_AddObjectToObject(value, "alarm");
@@ -386,6 +393,69 @@ cJSON *shim_state(const shim_policy *policy, const shim_snapshot *snapshot, int6
         cJSON_AddItemToObject(plugs, policy->plugs[i].alias, observation_json(snapshot->plugs[i], now));
     }
     return value;
+}
+
+void shim_suspend_writes(shim_snapshot *snapshot)
+{
+    snapshot->alarm.write_ready = false;
+    for (size_t i = 0; i < MAX_PLUGS; ++i) snapshot->plugs[i].write_ready = false;
+}
+
+/* The route and target have already been checked against this site's policy. */
+static observation *write_target(shim_snapshot *snapshot, shim_request request)
+{
+    return request.route == ROUTE_ARM ? &snapshot->alarm : &snapshot->plugs[request.plug];
+}
+
+observation shim_write_begin(shim_snapshot *snapshot, shim_request request)
+{
+    observation *target = write_target(snapshot, request);
+    observation prior = *target;
+    target->write_ready = false;
+    return prior;
+}
+
+void shim_write_submitted(shim_snapshot *snapshot, shim_request request)
+{
+    /* A submitted command may change the state even if the reply is lost. */
+    *write_target(snapshot, request) = (observation){0};
+}
+
+static device_state confirmed_state(shim_request request, const cJSON *result)
+{
+    if (!cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(result, "changed"))) return STATE_UNKNOWN;
+    if (request.route == ROUTE_ARM) {
+        const char *state = string_at(result, "state");
+        if (state && !strcmp(state, "ARMED_HOME")) return STATE_HOME;
+        if (state && !strcmp(state, "ARMED_AWAY")) return STATE_AWAY;
+    } else {
+        const cJSON *on = cJSON_GetObjectItemCaseSensitive(result, "on");
+        if (request.route == ROUTE_PLUG_ON && cJSON_IsTrue(on)) return STATE_ON;
+        if (request.route == ROUTE_PLUG_OFF && cJSON_IsFalse(on)) return STATE_OFF;
+    }
+    return STATE_UNKNOWN;
+}
+
+void shim_write_finish(shim_snapshot *snapshot, shim_request request, observation prior,
+                       shim_error error, bool submitted, const cJSON *result, int64_t now, bool pending)
+{
+    observation *target = write_target(snapshot, request);
+    if (!error.status) {
+        device_state state = confirmed_state(request, result);
+        *target = state == STATE_UNKNOWN ? (observation){0} : (observation){state, now, !pending};
+        return;
+    }
+    bool rejected = !strcmp(error.code, "provider_rejected");
+    if (submitted && !rejected) {
+        *target = (observation){0};
+        return;
+    }
+    /* Preserve the original timestamp. A failed preflight requires another
+       qualified observation before HA may offer the control again. */
+    bool restore = rejected || !strcmp(error.code, "incomplete_request") ||
+                   !strcmp(error.code, "arm_cooldown") || !strcmp(error.code, "plug_cooldown");
+    *target = prior;
+    target->write_ready = prior.write_ready && restore && !pending;
 }
 
 cJSON *shim_value(device_state state, bool command, bool changed)

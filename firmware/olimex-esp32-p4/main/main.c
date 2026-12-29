@@ -1,4 +1,5 @@
 #include "shim.h"
+#include "service.h"
 #include "panel.h"
 #include "panel_settings.h"
 #include "telemetry.h"
@@ -18,6 +19,10 @@
 #include "esp_eth_mac_esp.h"
 #include "esp_event.h"
 #include "esp_https_server.h"
+#include "esp_httpd_priv.h"
+#include "esp_timer.h"
+#include "lwip/sockets.h"
+#include "mbedtls/platform_util.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
@@ -44,7 +49,7 @@ static const char *TAG = "verisure-shim";
 typedef struct {
     verisure_site cloud;
     shim_snapshot snapshot;
-    cJSON *sensors;
+    telemetry_cache sensors;
     char revision[REVISION_SIZE];
 } site_service;
 
@@ -59,6 +64,8 @@ static EventGroupHandle_t network;
 static bool configured;
 static panel_mode boot_panel_mode;
 static atomic_uint poll_checks;
+static atomic_bool writer, reader;
+static int64_t cached_backoff;
 
 static bool clock_ready(void)
 {
@@ -136,11 +143,43 @@ static const char *status_line(int code)
     }
 }
 
-static esp_err_t json_response(httpd_req_t *req, shim_error error, cJSON *value)
+static int64_t now_ms(void)
 {
+    return esp_timer_get_time() / 1000;
+}
+
+/* The account and all live operations are serialized by cloud_lock. Publish
+   its cooldown separately so a status request never waits for cloud I/O. */
+static void release_cloud(void)
+{
+    xSemaphoreTake(cache_lock, portMAX_DELAY);
+    cached_backoff = account.backoff_until;
+    xSemaphoreGive(cache_lock);
+    xSemaphoreGive(cloud_lock);
+}
+
+static bool take_for_read(void)
+{
+    if (atomic_load(&writer) || xSemaphoreTake(cloud_lock, 0) != pdTRUE) return false;
+    if (!atomic_load(&writer)) return true;
+    xSemaphoreGive(cloud_lock);
+    return false;
+}
+
+static void erase_headers(httpd_req_t *req)
+{
+    struct httpd_req_aux *aux = req->aux;
+    if (aux->scratch) mbedtls_platform_zeroize(aux->scratch, aux->scratch_cur_size);
+}
+
+static esp_err_t json_response(httpd_req_t *req, shim_error error, cJSON *value,
+                               bool before_write, int64_t retry)
+{
+    erase_headers(req);
     if (!value) {
         if (!error.status) error = (shim_error){500, "internal_error"};
         value = shim_error_json(error.code);
+        if (before_write) cJSON_AddTrueToObject(value, "before_write");
     }
     char *body = cJSON_PrintUnformatted(value);
     cJSON_Delete(value);
@@ -149,81 +188,199 @@ static esp_err_t json_response(httpd_req_t *req, shim_error error, cJSON *value)
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     if (error.status == 401) httpd_resp_set_hdr(req, "WWW-Authenticate", "Bearer");
-    if (error.status == 429 || error.status == 503) {
-        httpd_resp_set_hdr(req, "Retry-After", !strcmp(error.code, "arm_cooldown") ? "60" : "30");
+    char seconds[16];
+    if ((error.status == 429 || error.status == 503) && strcmp(error.code, "busy")) {
+        if (retry <= 0) retry = !strcmp(error.code, "arm_cooldown") ? 60 : 30;
+        snprintf(seconds, sizeof(seconds), "%u", (unsigned)(retry > 3600 ? 3600 : retry));
+        httpd_resp_set_hdr(req, "Retry-After", seconds);
     }
     esp_err_t result = httpd_resp_sendstr(req, body);
     cJSON_free(body);
     return result;
 }
 
+static esp_err_t reject(httpd_req_t *req, int status, const char *reason)
+{
+    return json_response(req, (shim_error){status, reason}, NULL, req->method == HTTP_POST, 0);
+}
+
+typedef struct {
+    httpd_req_t *req;
+    site_service *site;
+    shim_request action;
+    int64_t start;
+    int64_t submitted_at;
+    int socket;
+    bool write;
+    char pin[9];
+} live_request;
+
+static bool connected(void *context)
+{
+    live_request *job = context;
+    if (!clock_ready() || job->socket < 0) return false;
+    /* No further input is expected on this single-command connection.
+       A FIN, TLS close notification, pipelined input or error cancels it.
+       Never read encrypted bytes out from under the TLS implementation. */
+    fd_set readers;
+    FD_ZERO(&readers);
+    FD_SET(job->socket, &readers);
+    struct timeval immediate = {0};
+    return select(job->socket + 1, &readers, NULL, NULL, &immediate) == 0;
+}
+
+static void submitted_now(void *context)
+{
+    live_request *job = context;
+    job->submitted_at = now_ms();
+    xSemaphoreTake(cache_lock, portMAX_DELAY);
+    shim_write_submitted(&job->site->snapshot, job->action);
+    xSemaphoreGive(cache_lock);
+}
+
+static shim_error admit(live_request *job)
+{
+    const shim_error busy = {503, "busy"};
+    if (!job->write) return take_for_read() ? (shim_error){0} : busy;
+    int64_t until = job->start + 8000;
+    while (now_ms() < until) {
+        if (!connected(job)) return (shim_error){400, "incomplete_request"};
+        if (xSemaphoreTake(cloud_lock, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (now_ms() < until) return (shim_error){0};
+            xSemaphoreGive(cloud_lock);
+            break;
+        }
+    }
+    return busy;
+}
+
+static void live_worker(void *arg)
+{
+    live_request *job = arg;
+    site_service *site = job->site;
+    bool arm = job->action.route == ROUTE_ARM;
+    command_window window = {
+        .deadline_ms = job->start + (arm ? 15000 : 27000),
+        .connected = connected, .context = job, .on_submit = submitted_now,
+    };
+    cJSON *result = NULL;
+    bool submitted = false;
+    int64_t retry = 0;
+    shim_error error = admit(job);
+    int64_t admitted = now_ms();
+    if (!error.status) {
+        observation prior = {0};
+        if (job->write) {
+            xSemaphoreTake(cache_lock, portMAX_DELAY);
+            prior = shim_write_begin(&site->snapshot, job->action);
+            xSemaphoreGive(cache_lock);
+        }
+        error = verisure_execute_window(&site->cloud, job->action, job->pin, &result, &submitted,
+                                        job->write ? &window : NULL);
+        int64_t until = account.backoff_until;
+        if (job->write) {
+            if (error.status == 429) until = arm ? site->cloud.next_arm : site->cloud.next_plug[job->action.plug];
+            bool pending = site->cloud.pending_until[arm ? MAX_PLUGS : job->action.plug] != 0;
+            xSemaphoreTake(cache_lock, portMAX_DELAY);
+            cached_backoff = account.backoff_until;
+            shim_write_finish(&site->snapshot, job->action, prior, error, submitted, result, time(NULL), pending);
+            xSemaphoreGive(cache_lock);
+        }
+        retry = until - now_ms() / 1000;
+        release_cloud();
+    }
+    if (job->write) {
+        ESP_LOGI(TAG, "Write port=%u route=%d result=%s submitted=%d wait_ms=%lld preflight_ms=%lld elapsed_ms=%lld",
+                 (unsigned)site->cloud.policy->port, (int)job->action.route, error.status ? error.code : "confirmed",
+                 submitted, (long long)(admitted - job->start),
+                 (long long)((submitted ? job->submitted_at : now_ms()) - admitted),
+                 (long long)(now_ms() - job->start));
+    }
+    mbedtls_platform_zeroize(job->pin, sizeof(job->pin));
+    httpd_resp_set_hdr(job->req, "Connection", "close");
+    json_response(job->req, error, result, job->write && !submitted, retry);
+    shutdown(job->socket, SHUT_RDWR);
+    httpd_req_async_handler_complete(job->req);
+    atomic_store(job->write ? &writer : &reader, false);
+    free(job);
+    vTaskDelete(NULL);
+}
+
+static esp_err_t start_live(httpd_req_t *req, shim_request action, const char *pin, int64_t start)
+{
+    bool post = req->method == HTTP_POST;
+    atomic_bool *slot = post ? &writer : &reader;
+    if ((!post && atomic_load(&writer)) || atomic_exchange(slot, true)) return reject(req, 503, "busy");
+    live_request *job = calloc(1, sizeof(*job));
+    if (job && httpd_req_async_handler_begin(req, &job->req) == ESP_OK) {
+        job->socket = httpd_req_to_sockfd(req);
+        job->site = req->user_ctx;
+        job->action = action;
+        job->start = start;
+        job->write = post;
+        if (pin) strcpy(job->pin, pin); /* Already validated to 4-8 digits. */
+        erase_headers(req);
+        erase_headers(job->req);
+        if (xTaskCreate(live_worker, "verisure-live", 16384, job, 5, NULL) == pdPASS) return ESP_OK;
+        mbedtls_platform_zeroize(job->pin, sizeof(job->pin));
+        httpd_req_async_handler_complete(job->req);
+    }
+    free(job);
+    atomic_store(slot, false);
+    return reject(req, 503, "busy");
+}
+
 static esp_err_t route(httpd_req_t *req)
 {
+    int64_t start = now_ms();
     site_service *site = req->user_ctx;
     const shim_policy *policy = site->cloud.policy;
-    const bool post = req->method == HTTP_POST;
-    char auth[TOKEN_SIZE + 7];
-    if (httpd_req_get_hdr_value_str(req, "Authorization", auth, sizeof(auth)) != ESP_OK ||
-        !shim_authorized(auth, policy->token)) {
-        return json_response(req, (shim_error){401, "unauthorized"}, NULL);
+    bool post = req->method == HTTP_POST;
+    const struct httpd_req_aux *aux = req->aux;
+    request_headers headers;
+    if (req->content_len) {
+        /* Do not let a rejected request hold the listener while HTTPD drains its body. */
+        httpd_resp_set_hdr(req, "Connection", "close");
+        reject(req, 400, "request_must_have_no_parameters");
+        return ESP_FAIL;
     }
-    if (req->content_len || strchr(req->uri, '?') ||
-        httpd_req_get_hdr_value_len(req, "Transfer-Encoding")) {
-        return json_response(req, (shim_error){400, "request_must_have_no_parameters"}, NULL);
+    if (strchr(req->uri, '?') ||
+        !service_headers(aux->scratch, aux->scratch_cur_size, aux->req_hdrs_count, &headers)) {
+        return reject(req, 400, "request_must_have_no_parameters");
     }
+    if (!shim_authorized(headers.authorization, policy->token)) return reject(req, 401, "unauthorized");
     shim_request request = shim_route_for(policy, req->uri, post);
-    if (!request.route) return json_response(req, (shim_error){404, "unknown_route"}, NULL);
-    char pin[9] = {0};
+    if (!request.route) return reject(req, 404, "unknown_route");
     if (post) {
-        char match[REVISION_SIZE + 2], expected[REVISION_SIZE + 2];
+        char expected[REVISION_SIZE + 2];
         snprintf(expected, sizeof(expected), "\"%s\"", site->revision);
-        if (httpd_req_get_hdr_value_str(req, "If-Match", match, sizeof(match)) != ESP_OK ||
-            strcmp(match, expected)) {
-            return json_response(req, (shim_error){412, "policy_changed"}, NULL);
+        if (!headers.revision || strcmp(headers.revision, expected)) return reject(req, 412, "policy_changed");
+        if (aux->sd->pending_len ||
+            (aux->sd->pending_fn && aux->sd->pending_fn(req->handle, aux->sd->fd) != 0)) {
+            return reject(req, 400, "request_must_have_no_parameters");
         }
     }
     if (post && request.route == ROUTE_ARM && policy->prompt_pin) {
-        if (httpd_req_get_hdr_value_str(req, "X-Verisure-Arm-Pin", pin, sizeof(pin)) != ESP_OK ||
-            !shim_pin_valid(pin)) {
-            return json_response(req, (shim_error){400, "arm_pin_required"}, NULL);
-        }
-    } else if (httpd_req_get_hdr_value_len(req, "X-Verisure-Arm-Pin")) {
-        return json_response(req, (shim_error){400, "request_must_have_no_parameters"}, NULL);
+        if (!shim_pin_valid(headers.pin)) return reject(req, 400, "arm_pin_required");
+    } else if (headers.pin) {
+        return reject(req, 400, "request_must_have_no_parameters");
     }
-    cJSON *result = NULL;
-    shim_error error = {0};
+    cJSON *result;
     if (request.route == ROUTE_CAPABILITIES) {
         result = shim_capabilities(policy, site->revision);
     } else if (request.route == ROUTE_STATE) {
         xSemaphoreTake(cache_lock, portMAX_DELAY);
         shim_snapshot snapshot = site->snapshot;
-        cJSON *sensors = cJSON_Duplicate(site->sensors, true);
+        if (!clock_ready() || now_ms() / 1000 < cached_backoff) shim_suspend_writes(&snapshot);
+        cJSON *sensors = telemetry_current(&site->sensors);
         xSemaphoreGive(cache_lock);
         result = shim_state(policy, &snapshot, time(NULL));
         if (sensors && !cJSON_AddItemToObject(result, "sensors", sensors)) cJSON_Delete(sensors);
-    } else if (!clock_ready()) {
-        error = (shim_error){503, "verisure_unavailable"};
-    } else if (xSemaphoreTake(cloud_lock, 0) != pdTRUE) {
-        error = (shim_error){503, "busy"};
     } else {
-        if (post) {
-            xSemaphoreTake(cache_lock, portMAX_DELAY);
-            observation *target = request.route == ROUTE_ARM ? &site->snapshot.alarm :
-                                                              &site->snapshot.plugs[request.plug];
-            *target = (observation){0};
-            xSemaphoreGive(cache_lock);
-        }
-        bool submitted = false;
-        error = verisure_execute(&site->cloud, request, pin, &result, &submitted);
-        (void)submitted;
-        if (post) {
-            ESP_LOGI(TAG, "Write on port %u route %d result %s", (unsigned)policy->port,
-                     (int)request.route, error.status ? error.code : "confirmed");
-        }
-        xSemaphoreGive(cloud_lock);
+        if (!clock_ready()) return reject(req, 503, "verisure_unavailable");
+        return start_live(req, request, headers.pin, start);
     }
-    memset(pin, 0, sizeof(pin));
-    return json_response(req, error, result);
+    return json_response(req, (shim_error){0}, result, false, 0);
 }
 
 static void start_https(size_t index)
@@ -232,7 +389,8 @@ static void start_https(size_t index)
     httpd_ssl_config_t options = HTTPD_SSL_CONFIG_DEFAULT();
     options.port_secure = settings.sites[index].port;
     options.httpd.ctrl_port = 32768 + index;
-    options.httpd.max_open_sockets = 2;
+    options.httpd.max_open_sockets = 3; /* Live read, queued write and cached status. */
+    options.httpd.lru_purge_enable = true;
     options.httpd.stack_size = 14336;
     options.httpd.recv_wait_timeout = 4;
     options.httpd.send_wait_timeout = 4;
@@ -248,39 +406,49 @@ static void start_https(size_t index)
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &handler));
 }
 
-static void poll(void *unused)
+static void poll_service(void *unused)
 {
     (void)unused;
+    poll_schedule schedule;
+    xEventGroupWaitBits(network, HAS_IP | CLOCK_SET, pdFALSE, pdTRUE, portMAX_DELAY);
+    schedule_start(&schedule, &settings, now_ms());
     for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(250));
         xEventGroupWaitBits(network, HAS_IP | CLOCK_SET, pdFALSE, pdTRUE, portMAX_DELAY);
-        for (size_t i = 0; i < settings.site_count && clock_ready(); ++i) {
-            if (xSemaphoreTake(cloud_lock, pdMS_TO_TICKS(700)) != pdTRUE) continue;
-            xSemaphoreTake(cache_lock, portMAX_DELAY);
-            shim_snapshot snapshot = services[i].snapshot;
-            xSemaphoreGive(cache_lock);
-            shim_error error = verisure_poll(&services[i].cloud, &snapshot);
-            atomic_fetch_add(&poll_checks, 1);
-            if (error.status) {
-                snapshot.alarm.write_ready = false;
-                for (size_t p = 0; p < settings.sites[i].plug_count; ++p) snapshot.plugs[p].write_ready = false;
-                ESP_LOGI(TAG, "Poll on port %u returned %s", (unsigned)settings.sites[i].port, error.code);
-            }
-            cJSON *sensors = NULL;
-            if (settings.sites[i].telemetry && !error.status) {
-                cJSON *raw = verisure_telemetry(&services[i].cloud);
-                sensors = telemetry_project(settings.sites[i].installation, raw, time(NULL));
-                cJSON_Delete(raw);
-            }
-            xSemaphoreTake(cache_lock, portMAX_DELAY);
-            services[i].snapshot = snapshot;
-            if (sensors) {
-                cJSON_Delete(services[i].sensors);
-                services[i].sensors = sensors;
-            }
-            xSemaphoreGive(cache_lock);
+        if (!take_for_read()) continue;
+        int64_t start = now_ms();
+        poll_job job = schedule_next(&schedule, start, account.refresh_at * 1000, account.backoff_until * 1000);
+        if (job.kind == IDLE) {
             xSemaphoreGive(cloud_lock);
+            continue;
         }
-        vTaskDelay(pdMS_TO_TICKS(60000));
+        site_service *site = &services[job.site];
+        shim_error error = {0};
+        if (job.kind == TELEMETRY) {
+            cJSON *raw = verisure_telemetry(&site->cloud);
+            xSemaphoreTake(cache_lock, portMAX_DELAY);
+            telemetry_refresh(&site->sensors, site->cloud.policy->installation, raw, time(NULL));
+            xSemaphoreGive(cache_lock);
+            cJSON_Delete(raw);
+        } else {
+            xSemaphoreTake(cache_lock, portMAX_DELAY);
+            shim_snapshot snapshot = site->snapshot;
+            xSemaphoreGive(cache_lock);
+            error = job.kind == RETRY ? verisure_poll_budget(&site->cloud, &snapshot, 8000) :
+                                        verisure_poll(&site->cloud, &snapshot);
+            atomic_fetch_add(&poll_checks, 1);
+            xSemaphoreTake(cache_lock, portMAX_DELAY);
+            cached_backoff = account.backoff_until;
+            site->snapshot = snapshot;
+            xSemaphoreGive(cache_lock);
+            if (error.status) {
+                ESP_LOGI(TAG, "Poll port=%u result=%s retry=%d elapsed_ms=%lld",
+                         (unsigned)site->cloud.policy->port, error.code, job.kind == RETRY,
+                         (long long)(now_ms() - start));
+            }
+        }
+        schedule_finish(&schedule, job, start, now_ms(), error.status && !strcmp(error.code, "verisure_unavailable"));
+        release_cloud();
     }
 }
 
@@ -506,7 +674,7 @@ static void usb_command(char *line)
         return;
     }
     if (panel_usb_command(state, boot_panel_mode, line)) return;
-    if (!configured || !clock_ready() || xSemaphoreTake(cloud_lock, 0) != pdTRUE) {
+    if (!configured || !clock_ready() || !take_for_read()) {
         usb_output("unavailable");
         return;
     }
@@ -529,7 +697,7 @@ static void usb_command(char *line)
         }
         if (!handled) usb_output("unknown_command");
     }
-    xSemaphoreGive(cloud_lock);
+    release_cloud();
 }
 
 static void usb_task(void *unused)
@@ -638,7 +806,7 @@ void app_main(void)
         }
         start_ethernet();
         for (size_t i = 0; i < settings.site_count; ++i) start_https(i);
-        ESP_ERROR_CHECK(xTaskCreate(poll, "verisure-cloud", 14336, NULL, 4, NULL) == pdPASS ? ESP_OK : ESP_FAIL);
+        ESP_ERROR_CHECK(xTaskCreate(poll_service, "verisure-cloud", 14336, NULL, 4, NULL) == pdPASS ? ESP_OK : ESP_FAIL);
     } else {
         ESP_LOGI(TAG, "Waiting for configuration over USB");
     }

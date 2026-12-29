@@ -54,6 +54,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.backend.set_plug.return_value = {"on": True}
         self.backend.telemetry.current.return_value = {}
         self.backend.account.backoff_until = 0
+        self.backend.pending = {}
         self.app = App(self.backend, CONFIG)
 
     async def request(
@@ -185,6 +186,7 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.request("POST", "/v1/alarm/arm", headers=headers + extra),
                              (400, {"error": "arm_pin_required"}))
         self.assertEqual((await self.request("POST", "/v1/plugs/example-plug/on", headers=headers + [pin]))[0], 400)
+        self.assertEqual((await self.request("GET", "/v1/capabilities", headers=[AUTH, pin]))[0], 400)
         self.backend.run.assert_not_called()
         self.assertEqual((await self.request("POST", "/v1/alarm/arm", headers=headers + [pin]))[0], 200)
         self.backend.arm.assert_called_once_with("1639", window=ANY)
@@ -388,6 +390,35 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         _, cached = await self.request("GET", "/v1/state")
         self.assertEqual(cached["plugs"]["on-only"], {**same, "write_ready": False})
 
+    async def test_confirmed_write_with_failed_cleanup_stays_visible_but_gated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session = Mock()
+            backend = Verisure(CONFIG, Path("unused"), session=session, state_directory=Path(directory))
+            backend.account.last_refresh = monotonic()
+            backend.approved["plug-1"] = {"kind": "Device", "location": None, "hazardous": False}
+            self.app = App(backend, CONFIG)
+            session.read_operations.side_effect = [
+                cloud_read(smartplugs=[plug_record("OFF")]),
+                cloud_read(smartplugs=[plug_record("ON")]),
+            ]
+            session.mutate_once.return_value = {"SmartPlugSetState": True}
+            persist = backend._persist_pending
+
+            def fail_cleanup(pending):
+                if not pending:
+                    raise OSError
+                persist(pending)
+
+            with patch.object(backend, "_persist_pending", side_effect=fail_cleanup), \
+                    patch("shim.upstream.sleep"), self.assertLogs("shim", level="ERROR"):
+                result = await self.request("POST", "/v1/plugs/example-plug/on")
+            self.assertEqual(result, (200, {"on": True, "changed": True}))
+            item = (await self.request("GET", "/v1/state"))[1]["plugs"]["example-plug"]
+            self.assertIs(item["state"], True)
+            self.assertFalse(item["write_ready"])
+            self.assertIn("plug-1", json.loads(backend.pending_path.read_text()))
+            session.mutate_once.assert_called_once()
+
 
 class SnapshotTests(unittest.TestCase):
     def setUp(self):
@@ -415,6 +446,27 @@ class SnapshotTests(unittest.TestCase):
                     self.session.read_operations(self.session.arm_state(CONFIG.installation))
                 self.assertEqual(raised.exception.retry_after, delay)
                 send.assert_called_once()
+
+    def test_throttled_mutation_keeps_marker_and_defers_the_whole_account(self):
+        for status, body in (
+            (429, b""), (503, b""), (403, b'{"error":"AUT_00021"}'),
+            (200, b'[{"errors":[{"message":"AUT_00021"}]}]'),
+        ):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                backend = Verisure(CONFIG, Path("unused"), session=self.session, state_directory=Path(directory))
+                backend.approved["plug-1"] = {"kind": "Device", "location": None, "hazardous": False}
+                replies = [
+                    provider_response(200, json.dumps(installation(smartplugs=[plug_record("ON")])).encode()),
+                    provider_response(status, body, {"Retry-After": "150"}),
+                ]
+                with patch.object(self.session, "_send", side_effect=replies) as send:
+                    with self.assertRaisesRegex(CommandError, "command_unconfirmed") as failed:
+                        backend.set_plug("plug-1", False)
+                    self.assertFalse(failed.exception.before_write)
+                    self.assertEqual((failed.exception.status, failed.exception.retry_after), (503, 150))
+                    self.assertIn("plug-1", json.loads(backend.pending_path.read_text()))
+                    self.assertEqual(backend.snapshot()[1], {"batch": "verisure_backoff"})
+                    self.assertEqual(send.call_count, 2)
 
     def test_short_budget_and_provider_failure_stage(self):
         body = b'[{"errors": [{"message": "SYS_00004"}]}]'
@@ -609,6 +661,25 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(failed.exception.stage, "arm_read")
         self.session.mutate_once.assert_not_called()
 
+    @patch("shim.upstream.sleep")
+    def test_throttle_before_or_after_arm_submission_has_distinct_outcomes(self, _sleep):
+        self.session.read_operations.side_effect = CommandError(503, "verisure_backoff", 90)
+        with self.assertRaisesRegex(CommandError, "verisure_backoff") as blocked:
+            self.backend.arm()
+        self.assertTrue(blocked.exception.before_write)
+        self.session.mutate_once.assert_not_called()
+        self.backend.account.backoff_until = 0
+        self.session.read_operations.side_effect = [
+            cloud_read(armState={"statusType": "DISARMED"}),
+            CommandError(503, "verisure_backoff", 180),
+        ]
+        self.session.mutate_once.return_value = {"armStateArmAway": "transaction"}
+        with self.assertRaisesRegex(CommandError, "command_unconfirmed") as failed:
+            self.backend.arm()
+        self.assertFalse(failed.exception.before_write)
+        self.assertEqual(failed.exception.retry_after, 180)
+        self.session.mutate_once.assert_called_once()
+
     def test_disconnect_during_journal_write_removes_marker_and_skips_cooldown(self):
         with tempfile.TemporaryDirectory() as directory:
             backend = Verisure(CONFIG, Path("unused"), session=self.session, state_directory=Path(directory))
@@ -789,10 +860,36 @@ class CloudTests(unittest.TestCase):
             restarted = Verisure(CONFIG, Path("unused"), session=self.session,
                                  state_directory=Path(directory))
             with self.assertRaisesRegex(CommandError, "awaiting_reconciliation"):
-                restarted._reconcile("plug-1")
-            with patch("shim.upstream.time", return_value=restarted.pending["plug-1"]):
-                restarted._reconcile("plug-1")
+                restarted._reconcile("plug-1", time())
+            restarted._reconcile("plug-1", restarted.pending["plug-1"])
             self.assertFalse(restarted.pending)
+
+    def test_reconciliation_requires_post_quiet_period_read_and_durable_cleanup(self):
+        self.backend.pending = {"plug-1": 120, "alarm": 120}
+        self.backend.account.last_refresh = monotonic()
+        self.session.read_operations.return_value = (
+            installation(armState={"statusType": "DISARMED"}) + installation(smartplugs=[plug_record("OFF")]),
+            None,
+        )
+        with patch("shim.upstream.time", side_effect=[119, 124]):
+            status, errors = self.backend.snapshot()
+        self.assertFalse(errors)
+        self.assertFalse(status["alarm"]["write_ready"])
+        self.assertFalse(status["plugs"]["example-plug"]["write_ready"])
+        with patch.object(self.backend, "_persist_pending", side_effect=OSError), \
+                self.assertLogs("shim", level="ERROR"):
+            status, errors = self.backend.snapshot()
+            self.assertFalse(status["alarm"]["write_ready"])
+            self.assertFalse(status["plugs"]["example-plug"]["write_ready"])
+            with self.assertRaisesRegex(CommandError, "command_state_unavailable") as blocked:
+                self.backend._reconcile("plug-1", 125)
+            self.assertTrue(blocked.exception.before_write)
+        self.assertEqual(self.backend.pending, {"plug-1": 120, "alarm": 120})
+        status, errors = self.backend.snapshot()
+        self.assertTrue(status["alarm"]["write_ready"])
+        self.assertTrue(status["plugs"]["example-plug"]["write_ready"])
+        self.assertFalse(self.backend.pending)
+        self.session.mutate_once.assert_not_called()
 
     def test_ambiguous_write_cools_down_only_that_plug(self):
         self.session.mutate_once.side_effect = CommandError(502, "command_unconfirmed")

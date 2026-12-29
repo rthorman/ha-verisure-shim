@@ -232,20 +232,28 @@ class CloudSession(Session):
                 cookies=self._cookies,
                 data=json.dumps([operation]), timeout=timeout, stream=True,
             ) as response:
-                if response.status_code == 429:
-                    delay = retry_after(response.headers.get("Retry-After"))
+                delay = retry_after(response.headers.get("Retry-After"))
+                if response.status_code == 429 or (response.status_code == 503 and delay is not None):
                     raise CommandError(503, "verisure_backoff", delay, stage="mutation_response")
-                if response.status_code in (401, 403):
-                    raise CommandError(403, "provider_rejected", stage="mutation_response")
+                try:
+                    body = read_body(response, deadline)
+                except CommandError:
+                    raise CommandError(502, "command_unconfirmed", stage="mutation_body") from None
                 if response.status_code != 200:
+                    if _response_signals_rate_limit(body.decode(errors="replace")):
+                        raise CommandError(503, "verisure_backoff", delay, stage="mutation_response")
+                    if response.status_code in (401, 403):
+                        raise CommandError(403, "provider_rejected", stage="mutation_response")
                     raise CommandError(502, "command_unconfirmed", stage="mutation_response")
                 try:
-                    reply = json.loads(read_body(response, deadline))
-                except (CommandError, ValueError, UnicodeError, RecursionError):
+                    reply = json.loads(body)
+                except (ValueError, UnicodeError, RecursionError):
                     raise CommandError(502, "command_unconfirmed", stage="mutation_body") from None
         except (requests.RequestException, HTTPError, OSError):
             raise CommandError(502, "command_unconfirmed", stage="mutation_transport") from None
         envelope = reply[0] if isinstance(reply, list) and len(reply) == 1 else reply
+        if read_error(envelope) == "verisure_backoff":
+            raise CommandError(503, "verisure_backoff", delay, stage="mutation_response")
         if arming and isinstance(envelope, dict) and isinstance(data := envelope.get("data"), dict):
             key = "armStateArmAway" if operation["operationName"] == "armAway" else "armStateArmHome"
             if isinstance(data.get(key), str) and data[key]:

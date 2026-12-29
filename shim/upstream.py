@@ -72,13 +72,22 @@ class Verisure:
             save_json(self.pending_path, pending)
         self.pending = pending
 
-    def _reconcile(self, key):
-        # Called only after an authoritative state read. Leave time for a
-        # previously submitted provider command to finish before accepting a new one.
-        if key in self.pending:
-            if time() < self.pending[key]:
+    def _ready_after_read(self, key, read_started):
+        # A reply arriving after the quiet period can still describe a sample
+        # taken during it. Require a qualified read started after the deadline.
+        if key not in self.pending:
+            return True
+        if read_started < self.pending[key]:
+            return False
+        self._clear_pending(key)
+        return key not in self.pending
+
+    def _reconcile(self, key, read_started):
+        if not self._ready_after_read(key, read_started):
+            if read_started < self.pending[key]:
                 raise CommandError(409, "awaiting_reconciliation")
-            self._clear_pending(key)
+            raise CommandError(503, "command_state_unavailable", stage="pending_journal",
+                               before_write=True)
 
     def _clear_pending(self, key):
         if key in self.pending:
@@ -89,6 +98,12 @@ class Verisure:
                 # The verified outcome stays valid. Until storage returns, the
                 # existing marker still gates subsequent commands.
                 LOG.error("Could not clear pending write journal")
+
+    def _unconfirmed_backoff(self, stage):
+        # The provider may throttle the mutation itself or a subsequent read.
+        # Neither response proves that nothing happened.
+        delay = max(1, ceil(self.account.backoff_until - monotonic()))
+        return CommandError(503, "command_unconfirmed", delay, stage=stage)
 
     def _submit(self, key, operation, *, window=None, arming=False):
         if window is not None:
@@ -117,6 +132,7 @@ class Verisure:
                 self._clear_pending(key)
             elif error.code == "verisure_backoff":
                 self.account.defer_snapshot(error)
+                raise self._unconfirmed_backoff(error.stage or "mutation_response") from None
             raise
         finally:
             if window is not None:
@@ -125,16 +141,17 @@ class Verisure:
     def arm(self, pin=None, *, window=None):
         target, result_key = ARM_TARGETS[self.config.arm_mode]
         budget = min(QUERY_BUDGET, window.remaining()) if window is not None else QUERY_BUDGET
+        read_started = time()
         try:
             state = self.alarm(budget=budget)["state"]
         except CommandError as error:
-            if error.code not in TRANSIENT_READ_ERRORS:
+            if error.code not in TRANSIENT_READ_ERRORS and error.code != "verisure_backoff":
                 raise
             raise CommandError(error.status, error.code, error.retry_after,
                                stage=error.stage or "arm_read", before_write=True) from None
         if window is not None:
             window.remaining()
-        self._reconcile("alarm")
+        self._reconcile("alarm", read_started)
         if state == target:
             return {"state": target, "changed": False}
         if state != DISARMED:
@@ -191,8 +208,12 @@ class Verisure:
             return read(*args, **kwargs)
         except RateLimitError:
             self.account.backoff_until = monotonic() + 30
-            raise CommandError(503, "command_unconfirmed") from None
-        except (CommandError, Error, OSError, ValueError):
+            raise self._unconfirmed_backoff("arm_confirm") from None
+        except CommandError as error:
+            if error.code == "verisure_backoff":
+                raise self._unconfirmed_backoff("arm_confirm") from None
+            raise CommandError(502, "command_unconfirmed") from None
+        except (Error, OSError, ValueError):
             raise CommandError(502, "command_unconfirmed") from None
 
     def _identity_matches(self, label, device):
@@ -259,6 +280,7 @@ class Verisure:
         return {"on": self._plug_record(label)["currentState"] == "ON"}
 
     def set_plug(self, label, on, *, window=None):
+        read_started = time()
         try:
             plug = self._plug_record(label, budget=PLUG_PREFLIGHT_BUDGET, recover=True, window=window)
         except CommandError as error:
@@ -268,7 +290,7 @@ class Verisure:
             raise CommandError(403, "plug_write_safety_unverified", before_write=True)
         if not self._identity_matches(label, plug["device"]):
             raise CommandError(403, "plug_identity_unverified", before_write=True)
-        self._reconcile(label)
+        self._reconcile(label, read_started)
         if (plug["currentState"] == "ON") == on:
             return {"on": on, "changed": False}
         now = monotonic()
@@ -293,6 +315,8 @@ class Verisure:
             except CommandError as error:
                 if error.code == "verisure_unavailable":
                     continue
+                if error.code == "verisure_backoff":
+                    raise self._unconfirmed_backoff("plug_confirm") from None
                 raise CommandError(502, "plug_command_unconfirmed", stage="plug_confirm") from None
             if confirmed.get("isHazardous") is not False or not self._identity_matches(label, confirmed["device"]):
                 raise CommandError(502, "plug_command_unconfirmed", stage="plug_confirm_identity")
@@ -335,6 +359,7 @@ class Verisure:
         if self.config.plugs:
             operations.append(self.session.smartplugs(self.config.installation))
         errors = {}
+        read_started = time()
         try:
             read_options = {} if budget is None else {"budget": budget}
             reply, delay = self.run(lambda: self.session.read_operations(*operations, **read_options))
@@ -360,7 +385,7 @@ class Verisure:
             try:
                 state = self.alarm_state(fields["alarm"])
                 status["alarm"] = observation(
-                    state, observed_at, self.config.allow_arm and observed_at >= self.pending.get("alarm", 0),
+                    state, observed_at, self.config.allow_arm and self._ready_after_read("alarm", read_started),
                 )
             except CommandError as error:
                 errors["alarm"] = error.code
@@ -377,11 +402,12 @@ class Verisure:
                     if (item := inventory.get(label)) is not None:
                         ready = (
                             (policy.allow_on or policy.allow_off)
+                            and item["state"] is not None
                             and item["hazardous"] is False
                             and self._identity_matches(label, {
                                 "__typename": item["kind"], "area": item["location"],
                             })
-                            and observed_at >= self.pending.get(label, 0)
+                            and self._ready_after_read(label, read_started)
                         )
                         status["plugs"][alias] = observation(item["state"], observed_at, ready)
         return status, errors

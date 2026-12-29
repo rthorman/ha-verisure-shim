@@ -92,14 +92,17 @@ class App:
         now = time()
         provider_wait = monotonic() < self.backend.account.backoff_until
 
-        def fresh(item):
+        def fresh(item, key):
             stamp = item["observed_at"]
             if stamp is None or not -5 <= now - stamp <= OBSERVATION_MAX_AGE:
                 return unavailable()
-            return {**item, "write_ready": False} if provider_wait else item
+            if provider_wait or key in self.backend.pending:
+                return {**item, "write_ready": False}
+            return item
 
-        return {"version": 1, "alarm": fresh(status["alarm"]),
-                "plugs": {alias: fresh(item) for alias, item in status["plugs"].items()},
+        return {"version": 1, "alarm": fresh(status["alarm"], "alarm"),
+                "plugs": {alias: fresh(item, self.config.plugs[alias].device_id)
+                          for alias, item in status["plugs"].items()},
                 "retry_after": None, "sensors": self.backend.telemetry.current()}
 
     def poll_snapshot(self, *, budget=None):
@@ -215,8 +218,6 @@ class App:
             or message.get("more_body")
         ):
             raise CommandError(400, "request_must_have_no_parameters")
-        if capabilities:
-            return self.capabilities()
         if method == "POST":
             revisions = [value for name, value in scope["headers"] if name == b"if-match"]
             if revisions != [f'"{self.policy_revision}"'.encode("ascii")]:
@@ -228,6 +229,8 @@ class App:
             action = partial(action, pins[0].decode("ascii"))
         elif pins:
             raise CommandError(400, "request_must_have_no_parameters")
+        if capabilities:
+            return self.capabilities()
         if snapshot:
             return self.cached_state()
         write_path = path if method == "POST" else None

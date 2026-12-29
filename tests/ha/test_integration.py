@@ -8,6 +8,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from threading import Event
@@ -80,6 +81,16 @@ class ArmViewTests(unittest.IsolatedAsyncioTestCase):
         coordinator.run_command.assert_awaited_once()
         self.assertEqual(coordinator.run_command.await_args.kwargs, {"pin": "1639"})
 
+        async def change_policy_while_reading():
+            coordinator.data = SimpleNamespace(
+                capabilities=SimpleNamespace(arm_mode="home", arm_pin_required=True)
+            )
+            return {"pin": "1639"}
+
+        request.json = change_policy_while_reading
+        self.assertEqual((await view.post(request, "allowed")).status, 409)
+        coordinator.run_command.assert_awaited_once()
+
 
 class Backend:
     def __init__(self):
@@ -91,6 +102,7 @@ class Backend:
         self.absent = set()
         self.telemetry = SimpleNamespace(current=self.sensors)
         self.account = SimpleNamespace(backoff_until=0)
+        self.pending = {}
 
     def run(self, action):
         return action()
@@ -208,11 +220,11 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
             while not server.started:
                 await asyncio.sleep(0.01)
 
-    def replace_app(self, policies=None, *, arm=True, token=TOKEN):
+    def replace_app(self, policies=None, *, arm=True, arm_mode="away", token=TOKEN):
         self.backend.config = SimpleNamespace(
             installation="test-installation",
             allow_arm=arm,
-            arm_mode="away",
+            arm_mode=arm_mode,
             token=token,
             plugs=POLICIES if policies is None else policies,
         )
@@ -452,6 +464,33 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
             await coordinator.run_command("both", "on", control="switch")
         self.assertEqual(self.backend.writes, [])
 
+    async def test_named_arm_button_never_dispatches_a_different_mode(self):
+        hass, entry = await self.load_ha()
+        away = ControlButton(entry, None, "arm")
+        self.assertTrue(away.available)
+        self.replace_app(arm_mode="home")
+        await entry.runtime_data.async_refresh()
+        self.assertFalse(away.available)
+        self.assertTrue(ControlButton(entry, None, "arm").available)
+        with self.assertRaisesRegex(HomeAssistantError, "shim policy"):
+            await away.async_press()
+        self.assertEqual(self.backend.writes, [])
+
+    async def test_command_waiting_for_refresh_cannot_follow_a_reassigned_alias(self):
+        hass, entry = await self.load_ha()
+        coordinator = entry.runtime_data
+        async with coordinator._lock:
+            command = asyncio.create_task(coordinator.run_command("both", "on", control="switch"))
+            await asyncio.sleep(0)
+            self.backend.plugs["replacement"] = False
+            self.replace_app({**POLICIES, "both": PlugPolicy("replacement", True, True)})
+            caps = await coordinator.client.capabilities()
+            snapshot = await coordinator.client.snapshot(caps)
+            coordinator.data = replace(coordinator.data, capabilities=caps, snapshot=snapshot)
+        with self.assertRaisesRegex(HomeAssistantError, "shim policy"):
+            await command
+        self.assertEqual(self.backend.writes, [])
+
     async def test_provider_backoff_keeps_cached_status_and_defers_commands(self):
         hass, entry = await self.load_ha()
         coordinator = entry.runtime_data
@@ -467,6 +506,32 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(coordinator.failures["both"]["before_write"])
         self.assertEqual(coordinator.control_block("on-only", "on"), "verisure_backoff")
         self.assertEqual(self.backend.writes, [("test-both", True)])
+
+    async def test_legacy_backoff_after_submission_hides_previous_state(self):
+        hass, entry = await self.load_ha()
+        coordinator = entry.runtime_data
+        self.assertIs(coordinator.observed("both").state, False)
+        self.backend.atomic_error = CommandError(503, "verisure_backoff", 120)
+        with self.assertRaisesRegex(HomeAssistantError, "outcome is unconfirmed"):
+            await coordinator.run_command("both", "on", control="switch")
+        self.assertIsNone(coordinator.observed("both"))
+        self.assertEqual(coordinator.failures["both"]["category"], "unconfirmed")
+        self.assertEqual(coordinator.control_block("on-only", "on"), "verisure_backoff")
+        await coordinator.async_refresh()
+        self.assertTrue(coordinator.last_update_success)
+        self.assertEqual(self.backend.writes, [("test-both", True)])
+
+    async def test_internal_error_preserves_explicit_pre_submission_refusal(self):
+        async with aiohttp.ClientSession() as session:
+            client = ShimClient(session, self.url, TOKEN, tls_context(self.pem))
+            caps = await client.capabilities()
+            for reason in ("internal_error", "incomplete_request"):
+                for before_write in (True, False):
+                    self.backend.atomic_error = CommandError(500, reason, before_write=before_write)
+                    with self.assertRaises(ShimError) as failed:
+                        await client.command(caps, "both", "on")
+                    self.assertIs(failed.exception.before_write, before_write)
+                    self.assertEqual(failed.exception.reason, reason if before_write else "command_unconfirmed")
 
     async def test_plug_cooldown_does_not_block_status_or_other_controls(self):
         hass, entry = await self.load_ha()

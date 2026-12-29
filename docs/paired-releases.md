@@ -4,13 +4,23 @@ The Debian shim and the Home Assistant client share a source repository and a re
 
 For an authorized release, test the matching pair and check the previous supported pairing in the upgrade order. The first client release keeps the previous HA REST/shell pairing working against the upgraded shim. The new HA client refuses the old shim that lacks discovery. Keep the previous supported artifacts available for rollback. See the [installation and rollback instructions](ha-integration.md).
 
-Align `shim.__version__`, the HA `manifest.json` version and the reviewed `vX.Y.Z` tag. The local `deploy/build-pair.sh vX.Y.Z <new-output-directory>` command exports that commit's shim bundle and HA integration, along with SHA-256 checksums. Document both versions, contract compatibility and test results in the release notes. Installing the HA integration does not install or update the guest. The standard `custom_components/verisure_shim` directory is the only future Marketplace item. The current minimum tested HA Core version is 2026.11.0.
+Align `shim.__version__`, the HA `manifest.json` version, the firmware `SHIM_VERSION` and the reviewed `vX.Y.Z` tag. The local `deploy/build-pair.sh vX.Y.Z <new-output-directory>` command exports that commit's shim bundle and HA integration, along with SHA-256 checksums. Document both versions, contract compatibility and test results in the release notes. Installing the HA integration does not install or update the guest. The standard `custom_components/verisure_shim` directory is the only Marketplace item. The current minimum tested HA Core version is 2026.11.0.
 
 Keep credentials, generated dashboards, saved sessions and deployment-specific state
 out of release archives. Review the [security reporting instructions](../SECURITY.md)
 and [project license](../LICENSE) when preparing an artifact.
 
-## Publish to the Marketplace
+## Update the Marketplace listing
+
+The [catalog submission](https://github.com/hacs/default/pull/16692) has merged.
+Publish the matching full GitHub release from the validated commit and allow
+time for catalog refresh. No new submission is needed for routine releases.
+Check the PNGs in the packaged integration as well as the source. Home
+Assistant requires [256 × 256 for `icon.png` and 512 × 512 for `icon@2x.png`](https://contributors.home-assistant.io/core/integrations/brands/).
+The shim test job checks both file headers and all three version markers.
+Keep P4 development images separate from the Marketplace integration.
+
+## Initial publication checklist
 
 1. Review the exact release commit, all refs and their reachable history, and the
    files that will appear in release archives. Check GitHub issues, pull requests,

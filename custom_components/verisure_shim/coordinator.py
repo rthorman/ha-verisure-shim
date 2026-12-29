@@ -183,7 +183,11 @@ class Coordinator(DataUpdateCoordinator[Data]):
         self.hass.bus.async_fire(EVENT, details, context=context)
         self.async_update_listeners()
 
-    async def run_command(self, alias, action, context=None, *, control=None, pin=None):
+    async def run_command(self, alias, action, context=None, *, control=None, pin=None,
+                          expected_arm_mode=None):
+        # A refresh holding this lock can reassign an alias or change arming
+        # mode. Bind the queued command to the policy the caller observed.
+        requested = self.data.capabilities if self.data is not None else None
         async with self._lock:
             dispatched = False
             try:
@@ -195,6 +199,8 @@ class Coordinator(DataUpdateCoordinator[Data]):
                 if reason := self.control_block(alias, action, control):
                     raise ShimError(reason)
                 caps = self.data.capabilities
+                if caps != requested or (expected_arm_mode is not None and expected_arm_mode != caps.arm_mode):
+                    raise ShimError("policy_denied")
                 dispatched = True
                 confirmed = await self.client.command(caps, alias, action, pin=pin)
             except asyncio.CancelledError:

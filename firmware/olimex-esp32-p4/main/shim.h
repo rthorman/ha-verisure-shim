@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include "cJSON.h"
 
+#define SHIM_VERSION "0.2.3"
 #define MAX_SITES 4
 #define MAX_PLUGS 16
 #define MAX_CONFIG 32768
@@ -83,6 +84,12 @@ shim_request shim_route_for(const shim_policy *policy, const char *path, bool po
 const char *shim_alarm_value(device_state state);
 cJSON *shim_capabilities(const shim_policy *policy, const char *revision);
 cJSON *shim_state(const shim_policy *policy, const shim_snapshot *snapshot, int64_t now);
+/* Call under the cache lock. No provider calls or storage operations here. */
+void shim_suspend_writes(shim_snapshot *snapshot);
+observation shim_write_begin(shim_snapshot *snapshot, shim_request request);
+void shim_write_submitted(shim_snapshot *snapshot, shim_request request);
+void shim_write_finish(shim_snapshot *snapshot, shim_request request, observation prior,
+                       shim_error error, bool submitted, const cJSON *result, int64_t now, bool pending);
 cJSON *shim_value(device_state state, bool command, bool changed);
 cJSON *shim_error_json(const char *code);
 

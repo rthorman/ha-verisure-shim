@@ -32,7 +32,8 @@ jobs:
           source_dir=firmware/olimex-esp32-p4
           cc -std=c17 -Wall -Wextra -Werror -I/usr/include/cjson -I"$source_dir/main" \
             "$source_dir/main/shim.c" "$source_dir/main/verisure.c" \
-            "$source_dir/main/telemetry.c" "$source_dir/tests/contract.c" \
+            "$source_dir/main/telemetry.c" "$source_dir/main/service.c" \
+            "$source_dir/tests/cache.c" "$source_dir/tests/contract.c" \
             -lcjson -lcrypto -o "$RUNNER_TEMP/olimex-contract"
           PYTHONPATH=. python "$source_dir/tests/test_contract.py" "$RUNNER_TEMP/olimex-contract"
   firmware:
