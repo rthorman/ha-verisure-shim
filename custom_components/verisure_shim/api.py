@@ -39,6 +39,7 @@ REASONS = {
     "verisure_unavailable": "unavailable",
     "verisure_enrollment_required": "unavailable",
     "verisure_authentication_failed": "unavailable",
+    "command_state_unavailable": "unavailable",
     "plug_unavailable": "unavailable",
     "plug_state_unknown": "unavailable",
     "alarm_state_unknown": "unavailable",
@@ -55,10 +56,11 @@ REASONS = {
 
 
 class ShimError(Exception):
-    def __init__(self, reason, retry_after=None):
+    def __init__(self, reason, retry_after=None, *, before_write=False):
         self.reason = reason
         self.category = REASONS[reason]
         self.retry_after = retry_after
+        self.before_write = before_write
         super().__init__(reason)
 
 
@@ -330,7 +332,7 @@ class ShimClient:
                 if response.status == 404:
                     raise ShimError("unknown_route" if writing else "protocol_mismatch")
                 if isinstance(reason, str) and reason in REASONS:
-                    raise ShimError(reason, delay)
+                    raise ShimError(reason, delay, before_write=writing and payload.get("before_write") is True)
                 if response.status in (429, 503) and not writing:
                     raise ShimError("busy", delay or 30)
                 raise ShimError(

@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from shim.telemetry import Telemetry
-from shim.upstream import CommandError
+from shim.cloud import CommandError
 
 
 class TelemetryTests(unittest.TestCase):
@@ -32,14 +32,14 @@ class TelemetryTests(unittest.TestCase):
     def test_partial_provider_data_preserves_false_and_excludes_private_fields(self):
         account = Mock()
         account.run.side_effect = lambda operation: operation()
-        account.session.request.return_value = [{
+        account.session.read_operations.return_value = ([{
             "errors": [{"message": "provider details"}],
             "data": {"installation": self.data},
-        }]
+        }], None)
         with patch("shim.telemetry.monotonic", return_value=100):
             readings = self.feed.refresh(account)
             self.assertEqual(self.feed.refresh(account), readings)
-        account.session.request.assert_called_once()
+        account.session.read_operations.assert_called_once()
         by_kind = {item["kind"]: item for item in readings.values()}
         self.assertEqual(by_kind["temperature"]["value"], 21.3)
         self.assertEqual(by_kind["temperature"]["device"], by_kind["humidity"]["device"])

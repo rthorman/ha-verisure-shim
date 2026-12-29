@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from threading import Event
 from time import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -26,8 +27,11 @@ from custom_components.verisure_shim.api import ShimClient, ShimError, tls_conte
 from custom_components.verisure_shim.arm_view import ArmView
 from custom_components.verisure_shim.button import ControlButton
 from custom_components.verisure_shim.coordinator import EVENT
-from shim.__main__ import App, PlugPolicy
-from shim.upstream import CommandError, observation, unavailable
+from shim.cloud import CommandError
+from shim.command import WriteWindow
+from shim.config import PlugPolicy
+from shim.service import App
+from shim.upstream import observation, unavailable
 
 DOMAIN = "verisure_shim"
 TOKEN = "a" * 43
@@ -86,6 +90,7 @@ class Backend:
         self.stale = False
         self.absent = set()
         self.telemetry = SimpleNamespace(current=self.sensors)
+        self.account = SimpleNamespace(backoff_until=0)
 
     def run(self, action):
         return action()
@@ -93,14 +98,17 @@ class Backend:
     def alarm(self):
         return {"state": "DISARMED"}
 
-    def arm(self):
+    def arm(self, *, window):
+        window.submit()
         self.writes.append(("alarm", "arm"))
         return {"state": "ARMED_AWAY", "changed": True}
 
     def plug(self, label):
         return {"on": self.plugs[label]}
 
-    def set_plug(self, label, on):
+    def set_plug(self, label, on, *, window):
+        if self.atomic_error is None or not self.atomic_error.before_write:
+            window.submit()
         self.writes.append((label, on))
         if self.atomic_error:
             raise self.atomic_error
@@ -118,7 +126,7 @@ class Backend:
             for kind, value in (("temperature", 20.5), ("humidity", 44), ("opening", False))
         }
 
-    def snapshot(self):
+    def snapshot(self, *, budget=None, site=None):
         now = time() - (95 if self.stale else 0)
         return {
             "alarm": observation("DISARMED", now),
@@ -354,6 +362,7 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hass.states.get(switch).state, "off")
         self.assertNotIn(TOKEN, json.dumps(events))
         self.assertEqual(self.backend.writes, [("test-both", True)])
+        prior = dict(self.app._state["plugs"]["both"])
         self.backend.atomic_error = CommandError(502, "command_unconfirmed")
         with self.assertRaisesRegex(HomeAssistantError, "outcome is unconfirmed"):
             await hass.services.async_call(
@@ -364,6 +373,9 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
         await entry.runtime_data.async_refresh()
         self.assertIsNone(entry.runtime_data.observed("both"))
         self.assertEqual(hass.states.get(switch).state, "unknown")
+        self.app._state["plugs"]["both"] = prior
+        await entry.runtime_data.async_refresh()
+        self.assertIsNone(entry.runtime_data.observed("both"))
         self.app.poll_snapshot()
         await entry.runtime_data.async_refresh()
         self.assertEqual(hass.states.get(switch).state, "off")
@@ -440,6 +452,22 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
             await coordinator.run_command("both", "on", control="switch")
         self.assertEqual(self.backend.writes, [])
 
+    async def test_provider_backoff_keeps_cached_status_and_defers_commands(self):
+        hass, entry = await self.load_ha()
+        coordinator = entry.runtime_data
+        switch = entity_registry.async_get(hass).async_get_entity_id(
+            "switch", DOMAIN, f"{entry.entry_id}:plug:both:switch",
+        )
+        self.backend.atomic_error = CommandError(503, "verisure_backoff", 120, before_write=True)
+        with self.assertRaisesRegex(HomeAssistantError, "waiting before contacting Verisure"):
+            await hass.services.async_call("switch", "turn_on", {"entity_id": switch}, blocking=True)
+        await coordinator.async_refresh()
+        self.assertTrue(coordinator.last_update_success)
+        self.assertEqual(hass.states.get(switch).state, "off")
+        self.assertTrue(coordinator.failures["both"]["before_write"])
+        self.assertEqual(coordinator.control_block("on-only", "on"), "verisure_backoff")
+        self.assertEqual(self.backend.writes, [("test-both", True)])
+
     async def test_plug_cooldown_does_not_block_status_or_other_controls(self):
         hass, entry = await self.load_ha()
         registry = entity_registry.async_get(hass)
@@ -476,21 +504,56 @@ class ContractTests(unittest.IsolatedAsyncioTestCase):
             [("test-both", True), ("test-on", True), ("alarm", "arm")],
         )
 
-    async def test_busy_backoff_and_malformed_policy_fail_closed(self):
+    async def test_busy_preserves_local_snapshot_and_malformed_policy_fails_closed(self):
         async with aiohttp.ClientSession() as session:
             client = ShimClient(session, self.url, TOKEN, tls_context(self.pem))
             capabilities = await client.capabilities()
-            with self.app.lock, self.assertRaises(ShimError) as busy:
+            with self.app.lock, patch("shim.service.COMMAND_WAIT_SECONDS", 0.1), self.assertRaises(ShimError) as busy:
                 await client.command(capabilities, "both", "on")
             self.assertEqual(
-                (busy.exception.category, busy.exception.retry_after), ("busy", 30)
+                (busy.exception.category, busy.exception.retry_after), ("busy", None)
             )
             self.assertEqual(self.backend.writes, [])
+            self.assertIs((await client.snapshot(capabilities)).plugs["both"].state, False)
             with (
                 patch.object(self.app, "capabilities", return_value={"version": 1}),
                 self.assertRaisesRegex(ShimError, "protocol_mismatch"),
             ):
                 await client.capabilities()
+
+    async def test_dropped_https_connection_stops_in_progress_preflight(self):
+        loop = asyncio.get_running_loop()
+        reading = asyncio.Event()
+        disconnected = Event()
+        original = self.backend.set_plug
+
+        class ObservedWindow(WriteWindow):
+            def cancel(self):
+                super().cancel()
+                disconnected.set()
+
+        def delayed(*args, **kwargs):
+            loop.call_soon_threadsafe(reading.set)
+            disconnected.wait(3)
+            return original(*args, **kwargs)
+
+        self.backend.set_plug = delayed
+        self.replace_app()
+        async with aiohttp.ClientSession() as session:
+            client = ShimClient(session, self.url, TOKEN, tls_context(self.pem))
+            caps = await client.capabilities()
+            with patch("shim.service.WriteWindow", ObservedWindow):
+                command = asyncio.create_task(client.command(caps, "both", "on"))
+                await asyncio.wait_for(reading.wait(), 2)
+                command.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await command
+                async with asyncio.timeout(4):
+                    while self.app.write_lock.locked():
+                        await asyncio.sleep(0.01)
+            self.assertTrue(disconnected.is_set())
+            self.assertEqual(self.backend.writes, [])
+            self.assertIs((await client.snapshot(caps)).plugs["both"].state, False)
 
     async def test_confirmed_write_and_no_op_on_matching_pair(self):
         async with aiohttp.ClientSession() as session:

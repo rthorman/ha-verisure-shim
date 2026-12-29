@@ -8,7 +8,7 @@ from functools import partial
 from time import time
 
 from .state import save_json
-from .upstream import CommandError
+from .cloud import CommandError
 
 SOCKET = "inventory.sock"
 APPROVALS = "inventory-approved.json"
