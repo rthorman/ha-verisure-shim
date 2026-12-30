@@ -7,6 +7,7 @@ import logging
 import re
 import socket
 import ssl
+from collections import Counter
 from contextlib import AsyncExitStack, ExitStack
 from functools import partial
 from hashlib import sha256
@@ -44,6 +45,7 @@ class App:
         self._state = {"alarm": unavailable(), "plugs": {alias: unavailable() for alias in config.plugs}}
         self._last_observed = {}
         self._poll_failures = 0
+        self.poll_counts = Counter()
         self.arm_pin_from_request = getattr(config, "arm_pin_from_request", False)
         policy = [
             config.installation, config.allow_arm, config.arm_mode,
@@ -106,7 +108,11 @@ class App:
         """Publish a complete cache replacement while holding the account lock."""
         start = monotonic()
         attempt = "scheduled" if budget is None else "retry"
+        initial_calls = self.backend.session.http_attempts
         status, errors = self.backend.snapshot(budget=budget, site=self.site)
+        self.poll_counts["http_attempts"] += self.backend.session.http_attempts - initial_calls
+        self.poll_counts[attempt] += 1
+        self.poll_counts["failed" if errors else "ok"] += 1
         previous = self._state
         batch_failed = errors.get("batch") in TRANSIENT_POLL_ERRORS
         if batch_failed or errors.get("alarm") in TRANSIENT_POLL_ERRORS:
@@ -123,10 +129,15 @@ class App:
             if observed:
                 self._last_observed[feed] = max(observed)
         ages = {name: round(now - stamp, 1) for name, stamp in self._last_observed.items()}
+        if self.backend.poll_stage:
+            self.poll_counts[self.backend.poll_stage] += 1
         for feed, code in errors.items():
-            LOG.warning("poll site=%s feed=%s error=%s elapsed_ms=%d observation_age_s=%s attempt=%s",
+            self.poll_counts[code] += 1
+            if self._poll_failures:
+                continue
+            LOG.warning("poll site=%s feed=%s error=%s elapsed_ms=%d observation_age_s=%s attempt=%s stage=%s",
                         self.site, feed, code, (monotonic() - start) * 1000,
-                        ages if feed == "batch" else ages.get(feed), attempt)
+                        ages if feed == "batch" else ages.get(feed), attempt, self.backend.poll_stage or "poll")
         if errors:
             self._poll_failures += 1
         elif self._poll_failures:
@@ -135,7 +146,13 @@ class App:
             self._poll_failures = 0
         else:
             LOG.debug("poll site=%s result=ok elapsed_ms=%d", self.site, (monotonic() - start) * 1000)
-        return errors.get("batch")
+        return errors.get("batch") or next((code for code in errors.values() if code in TRANSIENT_READ_ERRORS), None)
+
+    def retry_delay(self):
+        if not self._last_observed:
+            return SNAPSHOT_RETRY_DELAY
+        expires_in = min(self._last_observed.values()) + OBSERVATION_MAX_AGE - time()
+        return max(0, min(SNAPSHOT_RETRY_DELAY, expires_in - SNAPSHOT_RETRY_BUDGET))
 
     def _record_write(self, path, result=None, *, preserve=False):
         status = self._state
@@ -361,58 +378,96 @@ class SiteRouter:
         phases = {app: index * SNAPSHOT_INTERVAL / len(apps) for index, app in enumerate(apps)}
         due = {app: start + phase for app, phase in phases.items()}
         account = apps[0].backend.account
-        retry = None
-        failures = 0
+        retries = {}
+        failures = Counter()
         while True:
             app = min(due, key=due.get)
             scheduled = due[app]
-            early = retry is not None and retry[0] < scheduled
+            retry_site = min(retries, key=retries.get) if retries else None
+            early = retry_site is not None and retries[retry_site] < scheduled
             if early:
-                scheduled, app = retry
-                retry = None
+                app = retry_site
+                scheduled = retries.pop(app)
             await asyncio.sleep(max(0, scheduled - monotonic()))
             now = monotonic()
-            backoff = account.backoff_until
-            if now < backoff:
-                retry = None
-                if not early:
-                    due[app] = backoff + phases[app]
+            if now < account.backoff_until:
+                retries.clear()
+                for site in apps:
+                    due[site] = max(due[site], account.backoff_until + phases[site])
                 continue
-            if early and (
-                now + SNAPSHOT_RETRY_BUDGET > min(due.values())
-                or account.last_refresh is None
-                or now + SNAPSHOT_RETRY_BUDGET >= account.last_refresh + SESSION_REFRESH_INTERVAL
-            ):
-                continue
-            action = partial(app.poll_snapshot, budget=SNAPSHOT_RETRY_BUDGET) if early else app.poll_snapshot
-            error_code = None
+            budget = None
+            if early:
+                slot = min(due.values()) - now
+                if slot < 3:
+                    app.poll_counts["deferred_site"] += 1
+                    if min(due.values()) < due[app]:
+                        retries[app] = min(due.values()) + 1
+                    continue
+                budget = min(SNAPSHOT_RETRY_BUDGET, slot - 1)
+                if account.last_refresh is None or now + budget >= account.last_refresh + SESSION_REFRESH_INTERVAL:
+                    app.poll_counts["deferred_session"] += 1
+                    continue
+            else:
+                retries.pop(app, None)
+                if failures[app]:
+                    # A slowed site can drift close to a healthy site's slot.
+                    # Give the due peer first turn, or limit this recovery probe.
+                    healthy_slots = (ts for peer, ts in due.items() if not failures[peer])
+                    peer_due = min(healthy_slots, default=float("inf"))
+                    if peer_due - now < 3:
+                        due[app] = max(now, peer_due) + 1
+                        app.poll_counts["deferred_site"] += 1
+                        continue
+                    budget = min(SNAPSHOT_RETRY_BUDGET, peer_due - now - 1)
+            action = partial(app.poll_snapshot, budget=budget) if budget is not None else app.poll_snapshot
             try:
                 error_code = await app.single_flight(action)
             except CommandError as error:
                 if error.code != "busy":
                     raise
-                if not early:
+                app.poll_counts["deferred_busy"] += 1
+                if early:
+                    if now + 2 < due[app]:
+                        retries[app] = now + 2
+                else:
                     due[app] = now + 2
                 continue
-            except Exception as error:  # noqa: BLE001 - Log only the type of unexpected failures.
+            except Exception as error:
                 LOG.error("poll site=%s unexpected_error=%s", app.site, type(error).__name__)
+                error_code = "internal_error"
             finished = monotonic()
             if not early:
                 due[app] = now + SNAPSHOT_INTERVAL
                 if due[app] <= finished:
                     due[app] = finished + SNAPSHOT_INTERVAL
             if error_code not in TRANSIENT_READ_ERRORS:
-                failures = 0
+                failures[app] = 0
+                continue
+            failures[app] += 1
+            if failures[app] == 1:
+                retries[app] = finished + app.retry_delay()
             else:
-                failures += 1
-                if failures == 1:
-                    retry = (finished + SNAPSHOT_RETRY_DELAY, app)
-                else:
-                    delay = SNAPSHOT_INTERVAL * 2 ** min(failures - 2, 2)
-                    LOG.warning("poll account_backoff_s=%d consecutive_failures=%d", delay, failures)
-                    # Send the next probe to the site that has waited longest.
-                    due = {site: finished + delay + phase for site, phase in
-                           zip(sorted(due, key=due.get), phases.values())}
+                delay = SNAPSHOT_INTERVAL * 2 ** min(failures[app] - 2, 2)
+                due[app] = max(due[app], finished + delay)
+                app.poll_counts["site_backoff"] += 1
+
+    async def report_polls(self):
+        """Report per-site poll costs and all account HTTP attempts once per hour."""
+        apps = [app for app, _ in self.listeners.values()]
+        session = apps[0].backend.session
+        previous = {app: Counter() for app in apps}
+        previous_calls = 0
+        while True:
+            await asyncio.sleep(3600)
+            calls = session.http_attempts
+            LOG.info("poll hour account_http_attempts=%d", calls - previous_calls)
+            previous_calls = calls
+            for app in apps:
+                totals = app.poll_counts.copy()
+                delta = totals - previous[app]
+                previous[app] = totals
+                LOG.info("poll hour site=%s %s", app.site,
+                         " ".join(f"{key}={value}" for key, value in sorted(delta.items())) or "scheduled=0")
 
     async def refresh_telemetry(self):
         while True:
@@ -432,7 +487,7 @@ class SiteRouter:
             async with AsyncExitStack() as stack:
                 for app, operator in self.listeners.values():
                     await stack.enter_async_context(serve_review(app, operator))
-                maintenance = [asyncio.create_task(task()) for task in (self.refresh_status, self.refresh_telemetry)]
+                maintenance = [asyncio.create_task(task()) for task in (self.refresh_status, self.refresh_telemetry, self.report_polls)]
                 try:
                     await send({"type": "lifespan.startup.complete"})
                     await receive()

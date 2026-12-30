@@ -120,8 +120,10 @@ def field_from(parent, key):
 class CloudSession(Session):
     """Pin mutations to a single attempt using the active vsure session."""
 
-    @staticmethod
-    def _send(method, url, **kwargs):
+    http_attempts = 0
+
+    def _send(self, method, url, **kwargs):
+        self.http_attempts += 1
         # The vsure cookie jar remains the sole session state used across requests.
         with requests.Session() as transport:
             transport.trust_env = False

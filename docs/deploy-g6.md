@@ -113,14 +113,20 @@ A batch has a 15-second read timeout and shares a 25-second budget across known
 Verisure origins, reserving part of the budget for the alternate origin. A
 socket read already in progress can finish or reach its timeout after the
 deadline. An isolated transient batch failure can get one short read retry
-before the next scheduled batch. Consecutive connectivity failures delay the
-next polls. Rate limits pause polling across the account. The pause starts at
+before the next scheduled batch. Each installation tracks its own transient failures.
+Recovery reads use the time available before the next healthy site's slot.
+The retry delay shortens as the oldest observation approaches expiry.
+Repeated failures delay probes for the affected site by up to four minutes. Rate limits pause polling across the account. The pause starts at
 one minute, backs off up to 15 minutes on repeated limits, and honors longer
 provider `Retry-After` values. Write checks and optional telemetry use the same
 account lock.
 
 Poll warning logs identify the site, the affected feed or batch, the failure
 category, the elapsed time and the age of the last available observation.
+Each service hour, the journal counts scheduled and recovery polls, failed
+polls, safe error codes, deferred polls by reason and HTTP attempts for each
+site's polling. The account total includes commands, telemetry and session
+maintenance. Each attempted origin counts, including failed attempts.
 Debug logs include successful poll durations. Only the projected local
 observations are retained in the status cache.
 

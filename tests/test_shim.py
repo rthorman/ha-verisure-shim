@@ -48,6 +48,8 @@ def provider_response(status, body=b"", headers=None):
 class InterfaceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.backend = Mock()
+        self.backend.session.http_attempts = 0
+        self.backend.poll_stage = None
         self.backend.run.side_effect = lambda action: action()
         self.backend.alarm.return_value = {"state": "DISARMED"}
         self.backend.arm.return_value = {"state": "ARMED_AWAY"}
@@ -960,7 +962,7 @@ class FilesystemTests(unittest.TestCase):
 
 
 class SiteRouterTests(unittest.IsolatedAsyncioTestCase):
-    async def test_transient_poll_retries_once_and_backs_off_across_sites(self):
+    async def test_transient_poll_preserves_peer_slots_and_spaces_recovery(self):
         class Complete(Exception):
             pass
 
@@ -971,11 +973,25 @@ class SiteRouterTests(unittest.IsolatedAsyncioTestCase):
             ),
             (
                 [("verisure_unavailable", 15), ("verisure_read_timeout", 8), ("verisure_unavailable", 1)],
-                [(0, "site-a", None), (19, "site-a", 8), (87, "site-b", None), (208, "site-a", None)],
+                [(0, "site-a", None), (19, "site-a", 8), (30, "site-b", None), (35, "site-b", 8),
+                 (87, "site-a", 2), (90, "site-b", None)],
             ),
             (
                 [("verisure_unavailable", 22)],
-                [(0, "site-a", None), (30, "site-b", None), (60, "site-a", None), (90, "site-b", None)],
+                [(0, "site-a", None), (26, "site-a", 3), (30, "site-b", None), (60, "site-a", None)],
+            ),
+        ]
+        cases += [
+            (
+                [("verisure_unavailable", 1)] * 8,
+                [(0, "site-a", None), (5, "site-a", 8), (30, "site-b", None),
+                 (35, "site-b", 8), (66, "site-a", 8), (96, "site-b", 8),
+                 (187, "site-a", 8), (217, "site-b", 8)],
+            ),
+            (
+                [(None, 1), ("verisure_unavailable", 15), ("verisure_unavailable", 3)],
+                [(0, "site-a", None), (30, "site-b", None), (49, "site-b", 8),
+                 (60, "site-a", None), (112, "site-b", 7), (120, "site-a", None)],
             ),
         ]
         for outcomes, expected in cases:
@@ -1010,6 +1026,30 @@ class SiteRouterTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(Complete):
                         await router.refresh_status()
                 self.assertEqual(starts, expected)
+
+    async def test_hourly_summary_includes_origin_attempts_and_deferrals(self):
+        class Complete(Exception):
+            pass
+
+        config = SimpleNamespace(**{**vars(CONFIG), "port": 8443})
+        account = Mock()
+        account.session.http_attempts = 12
+        with tempfile.TemporaryDirectory() as directory:
+            router = SiteRouter({"site-a": config}, account, Path(directory))
+            app, _ = router.listeners[8443]
+            app.poll_counts.update(ok=4, scheduled=5, http_attempts=7, deferred_site=1)
+            with patch("shim.service.asyncio.sleep", side_effect=[None, Complete]), \
+                    self.assertLogs("shim", level="INFO") as logs, self.assertRaises(Complete):
+                await router.report_polls()
+            self.assertIn("account_http_attempts=12", logs.output[0])
+            self.assertIn("site=site-a deferred_site=1 http_attempts=7 ok=4 scheduled=5", logs.output[1])
+
+    def test_retry_uses_remaining_observation_lifetime(self):
+        app = App(Mock(), CONFIG)
+        app._last_observed["alarm"] = 100
+        for now, expected in ((160, 4), (180, 2), (185, 0), (200, 0)):
+            with self.subTest(now=now), patch("shim.service.time", return_value=now):
+                self.assertEqual(app.retry_delay(), expected)
 
     async def test_status_batches_are_staggered_and_resume_after_shared_backoff(self):
         class Complete(Exception):

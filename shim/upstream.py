@@ -48,6 +48,7 @@ class Verisure:
             ):
                 raise ValueError("Invalid pending writes state")
             self.pending = pending
+        self.poll_stage = None
         self.telemetry = Telemetry(config.installation)
 
     def run(self, action):
@@ -329,6 +330,7 @@ class Verisure:
     def snapshot(self, *, budget=None, site=None):
         """Read one site's batch and project the two feeds independently."""
         status = {"alarm": unavailable(), "plugs": {alias: unavailable() for alias in self.config.plugs}}
+        self.poll_stage = None
         if monotonic() < self.account.backoff_until:
             return status, {"batch": "verisure_backoff"}
         operations = [self.session.arm_state(self.config.installation)]
@@ -340,8 +342,7 @@ class Verisure:
             reply, delay = self.run(lambda: self.session.read_operations(*operations, **read_options))
         except CommandError as error:
             self.account.defer_snapshot(error)
-            if site is not None:
-                LOG.warning("poll upstream site=%s stage=%s error=%s", site, error.stage or "batch", error.code)
+            self.poll_stage = error.stage
             errors["batch"] = error.code
             return status, errors
 
@@ -352,6 +353,7 @@ class Verisure:
                 fields[feed] = installation_from_read(envelope, delay)
             except CommandError as error:
                 errors[feed] = error.code
+                self.poll_stage = error.stage or self.poll_stage
         if "verisure_backoff" in errors.values():
             self.account.defer_snapshot(CommandError(503, "verisure_backoff", delay))
         else:

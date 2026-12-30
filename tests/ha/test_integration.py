@@ -83,6 +83,8 @@ class ArmViewTests(unittest.IsolatedAsyncioTestCase):
 
 class Backend:
     def __init__(self):
+        self.session = SimpleNamespace(http_attempts=0)
+        self.poll_stage = None
         self.atomic_error = None
         self.plugs = {policy.device_id: False for policy in POLICIES.values()}
         self.writes = []
