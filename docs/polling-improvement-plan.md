@@ -114,6 +114,13 @@ Use these measurements to decide whether to test earlier failover or a
 shorter timeout. Keep credentials, session material, PINs and provider
 response bodies out of the logs.
 
+Stage B is complete when the hourly totals reconcile with the operation
+breakdown, sample failures can be traced from the scheduled poll through
+account admission and the provider result to recovery, and network or
+maintenance interruptions are identified in the daily comparison. See
+the [deployment guide](deploy-g6.md#check-polling-after-rollout) for the
+journal fields and collection procedure.
+
 ### 4. Evaluate an alarm-only fallback if needed
 
 For installations with smart plugs, the normal batch includes both alarm
@@ -137,13 +144,25 @@ freshness and HTTP attempts.
 
 ## Evaluation sequence
 
-| Stage | Scope | Proposed duration |
+| Stage | Scope | Duration |
 | --- | --- | ---: |
-| A | Extend the current baseline | 2 additional days |
+| A | Extend the current baseline (closed 1 January 2027) | 41 h 23 min |
 | B | Add diagnostics and confirm the measurements | 3 days |
 | C | Evaluate the revised recovery schedule | 3 days |
 | D | Evaluate status priority, then telemetry intervals one at a time | 3 days per configuration |
 | E | Evaluate alarm-only fallback if the earlier stages leave repeated gaps | 3 days |
+
+Stage A closed at 13:25 CET on 1 January 2027. The shortened window began
+at 20:02 CET on 30 December 2026.
+
+**External G6 network outage, 31 December 2026 (CET).** The physical
+`eno1` transmit queue stalled at 20:23:06 while carrier remained up.
+After the cable reconnect, the link recovered at 22:55:18. G6 rebooted
+around 23:10. Classify this as a G6 Ethernet outage and subsequent host
+maintenance. Treat any concurrent shim or Home Assistant connectivity
+loss as affected by the host network, separate from shim or Verisure
+polling failures. Retain the measured Home Assistant downtime in the
+overall availability figures. Stage B is the next stage.
 
 Use one active version per account. Compare equal 24-hour windows in similar
 network conditions and flag maintenance or restarts. Record daily gap count,

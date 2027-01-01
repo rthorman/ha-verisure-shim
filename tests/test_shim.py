@@ -3,6 +3,7 @@ import json
 import logging
 import tempfile
 import unittest
+from collections import Counter
 from io import BytesIO
 from pathlib import Path
 from threading import Event
@@ -17,6 +18,7 @@ from shim.account import VerisureAccount
 from shim.cloud import CloudSession, CommandError
 from shim.command import ARM_SUBMIT_LIMIT, PLUG_SUBMIT_LIMIT, WriteWindow
 from shim.config import Config, PlugPolicy, load_sites
+from shim.diagnostics import provider_activity
 from shim.service import App, SiteRouter
 from shim.state import lock_state
 from shim.upstream import Verisure, observation, unavailable
@@ -214,8 +216,10 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.backend.set_plug.return_value = {"on": True, "changed": True}
         with self.assertLogs("shim", level="INFO") as logs:
             self.assertEqual((await self.request("POST", "/v1/plugs/on-only/on"))[0], 200)
-        self.assertEqual(len(logs.output), 1)
-        self.assertRegex(logs.output[0], r"^INFO:shim:write site=default path=/v1/plugs/on-only/on "
+        self.assertEqual(len(logs.output), 2)
+        self.assertRegex(logs.output[0], r"^INFO:shim:account_lock site=default operation=command "
+                                        r"poll_id=- result=acquired holder=- wait_ms=\d+$")
+        self.assertRegex(logs.output[1], r"^INFO:shim:write site=default path=/v1/plugs/on-only/on "
                                         r"result=changed wait_ms=\d+ preflight_ms=\d+ elapsed_ms=\d+$")
 
     async def test_busy_commands_are_rejected_without_queuing(self):
@@ -394,6 +398,25 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
 class SnapshotTests(unittest.TestCase):
     def setUp(self):
         self.session = CloudSession("user", "password")
+
+    def test_diagnostics_attribute_failover_and_session_requests_without_payloads(self):
+        private_body = b'{"error":"private-payload"}'
+        responses = [provider_response(200), provider_response(502, private_body),
+                     provider_response(200, b'[{"data":{}}]')]
+        origins = tuple(self.session._base_urls)
+        with patch("requests.Session.request", side_effect=responses), self.assertLogs("shim") as logs:
+            with provider_activity("quick_retry", site="garage", poll_id=123):
+                with provider_activity("session"):
+                    self.session._send("POST", origins[0] + "/login?token=private-token",
+                                       data="private-credential")
+                self.session.read_operations(self.session.arm_state(CONFIG.installation))
+        self.assertEqual(self.session.http_attempts_by_operation(), Counter(session=1, quick_retry=2))
+        self.assertEqual(self.session.http_attempts, 3)
+        self.assertIn("operation=session poll_id=123", logs.output[0])
+        self.assertIn("origin=" + origins[0].removeprefix("https://") + " outcome=batch_http",
+                      logs.output[2])
+        self.assertIn("origin=" + origins[1].removeprefix("https://") + " outcome=ok", logs.output[4])
+        self.assertNotIn("private-", "\n".join(logs.output))
 
     def test_batch_uses_remaining_budget_when_failing_over(self):
         alarm = self.session.arm_state(CONFIG.installation)
@@ -1033,16 +1056,23 @@ class SiteRouterTests(unittest.IsolatedAsyncioTestCase):
 
         config = SimpleNamespace(**{**vars(CONFIG), "port": 8443})
         account = Mock()
-        account.session.http_attempts = 12
+        account.session.http_attempts_by_operation.side_effect = [
+            Counter(scheduled=5, quick_retry=1, recovery_probe=1, telemetry=2, session=2, command=1),
+            Counter(scheduled=6, quick_retry=1, recovery_probe=1, telemetry=2, session=2, command=2),
+        ]
         with tempfile.TemporaryDirectory() as directory:
             router = SiteRouter({"site-a": config}, account, Path(directory))
             app, _ = router.listeners[8443]
             app.poll_counts.update(ok=4, scheduled=5, http_attempts=7, deferred_site=1)
-            with patch("shim.service.asyncio.sleep", side_effect=[None, Complete]), \
+            with patch("shim.service.asyncio.sleep", side_effect=[None, None, Complete]), \
                     self.assertLogs("shim", level="INFO") as logs, self.assertRaises(Complete):
                 await router.report_polls()
             self.assertIn("account_http_attempts=12", logs.output[0])
+            self.assertIn("scheduled=5 quick_retry=1 recovery_probe=1 telemetry=2 session=2 command=1",
+                          logs.output[0])
             self.assertIn("site=site-a deferred_site=1 http_attempts=7 ok=4 scheduled=5", logs.output[1])
+            self.assertIn("account_http_attempts=2 scheduled=1 quick_retry=0 recovery_probe=0 "
+                          "telemetry=0 session=0 command=1", logs.output[2])
 
     def test_retry_uses_remaining_observation_lifetime(self):
         app = App(Mock(), CONFIG)

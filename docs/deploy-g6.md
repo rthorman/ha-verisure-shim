@@ -130,6 +130,14 @@ maintenance. Each attempted origin counts, including failed attempts.
 Debug logs include successful poll durations. Only the projected local
 observations are retained in the status cache.
 
+For the three-day diagnostics run, use `poll_id` within each service
+invocation to follow `poll_due`, `account_lock`, `poll_start`, provider
+events and `poll_result`, or to see why a poll was deferred. The hourly
+account line breaks HTTP attempts down by operation. Use that line for
+totals. `provider_read` describes the result after processing the reply
+and overlaps with `provider_http`. Save each day's measurements before
+the size-limited journal rotates.
+
 Read the service's own journal namespace when investigating provider timeouts
 or plug command failures.
 

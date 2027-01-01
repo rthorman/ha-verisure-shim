@@ -17,6 +17,7 @@ from verisure import AuthenticationError, Error, LoginError, RateLimitError
 from .cloud import (
     QUERY_BUDGET, CloudSession, CommandError, data_from, field_from, installation_from_read, record,
 )
+from .diagnostics import provider_activity
 from .state import save_json
 
 SESSION_REFRESH_INTERVAL = 480
@@ -158,7 +159,8 @@ class VerisureAccount:
         stage = "session_refresh"
         try:
             if self.last_refresh is None or now - self.last_refresh > SESSION_REFRESH_INTERVAL:
-                self._refresh()
+                with provider_activity("session"):
+                    self._refresh()
             stage = "request"
             return action()
         except CommandError as error:

@@ -21,6 +21,7 @@ from . import __version__
 from .account import SESSION_REFRESH_INTERVAL
 from .cloud import TRANSIENT_READ_ERRORS, CommandError
 from .command import WriteWindow
+from .diagnostics import activity, poll_ids, provider_activity
 from .operator import InventoryReview, serve_review
 from .state import site_directory
 from .upstream import OBSERVATION_MAX_AGE, Verisure, observation, unavailable
@@ -34,11 +35,13 @@ TRANSIENT_POLL_ERRORS = TRANSIENT_READ_ERRORS | {"verisure_backoff"}
 
 
 class App:
-    def __init__(self, backend, config, *, lock=None, write_lock=None, site=None, shared=False):
+    def __init__(self, backend, config, *, lock=None, write_lock=None, site=None, shared=False,
+                 lock_activity=None):
         self.backend = backend
         self.authorization = b"Bearer " + config.token.encode("ascii")
         self.lock = Lock() if lock is None else lock
         self.write_lock = Lock() if write_lock is None else write_lock
+        self.lock_activity = {} if lock_activity is None else lock_activity
         self.site = site if site is not None else "default"
         self.shared = shared
         self.config = config
@@ -108,6 +111,10 @@ class App:
         """Publish a complete cache replacement while holding the account lock."""
         start = monotonic()
         attempt = "scheduled" if budget is None else "retry"
+        _, operation, poll_id = activity.get()
+        if poll_id != "-":
+            self.poll_counts[f"poll_{operation}"] += 1
+            LOG.info("poll_start site=%s operation=%s poll_id=%s", self.site, operation, poll_id)
         initial_calls = self.backend.session.http_attempts
         status, errors = self.backend.snapshot(budget=budget, site=self.site)
         self.poll_counts["http_attempts"] += self.backend.session.http_attempts - initial_calls
@@ -146,6 +153,11 @@ class App:
             self._poll_failures = 0
         else:
             LOG.debug("poll site=%s result=ok elapsed_ms=%d", self.site, (monotonic() - start) * 1000)
+        if poll_id != "-":
+            LOG.info("poll_result site=%s operation=%s poll_id=%s result=%s elapsed_ms=%d "
+                     "observation_age_s=%s errors=%s",
+                     self.site, operation, poll_id, "failed" if errors else "ok",
+                     (monotonic() - start) * 1000, ages, errors)
         return errors.get("batch") or next((code for code in errors.values() if code in TRANSIENT_READ_ERRORS), None)
 
     def retry_delay(self):
@@ -280,10 +292,24 @@ class App:
                             window=None):
         # Reserve one write across sites while a cloud read finishes. Other
         # requests cannot start a second write or a new cloud read in the gap.
+        _, operation, poll_id = activity.get()
+        operation = "command" if write_path else operation
+        if operation == "other":
+            operation = "interactive_read"
+        requested = monotonic()
+        holder = self.lock_activity.get("holder", "-")
+
+        def log_lock(result):
+            LOG.info("account_lock site=%s operation=%s poll_id=%s result=%s holder=%s wait_ms=%d",
+                     self.site, operation, poll_id, result, holder,
+                     int((monotonic() - requested) * 1000))
+
         if write_path:
             if not self.write_lock.acquire(blocking=False):
+                log_lock("write_reserved")
                 raise CommandError(503, "busy")
         elif self.write_lock.locked():
+            log_lock("write_reserved")
             raise CommandError(503, "busy")
         try:
             if not self.lock.acquire(blocking=False):
@@ -293,7 +319,9 @@ class App:
         except BaseException:
             if write_path:
                 self.write_lock.release()
+            log_lock("not_acquired")
             raise
+        self.lock_activity["holder"] = operation
 
         def run():
             admitted = monotonic()
@@ -307,7 +335,8 @@ class App:
                     if window is not None:
                         window.remaining()
                     self._record_write(write_path, preserve=True)
-                result = action()
+                with provider_activity(operation, site=self.site):
+                    result = action()
                 if write_path:
                     self._record_write(write_path, result)
                     LOG.info("write site=%s path=%s result=%s %s", self.site, write_path,
@@ -328,10 +357,13 @@ class App:
                     LOG.error("write site=%s path=%s result=internal_error", self.site, write_path)
                 raise
             finally:
+                self.lock_activity.pop("holder", None)
                 self.lock.release()
                 if write_path:
                     self.write_lock.release()
 
+        if poll_id != "-" or operation in ("command", "telemetry"):
+            log_lock("acquired")
         if window is None:
             return await asyncio.shield(asyncio.to_thread(run))
 
@@ -362,13 +394,14 @@ class SiteRouter:
     def __init__(self, configs, account, directory):
         lock = Lock()
         write_lock = Lock()
+        lock_activity = {}
         self.listeners = {}
         for alias, config in configs.items():
             state = site_directory(directory, alias)
             state.mkdir(mode=0o700, parents=True, exist_ok=True)
             backend = Verisure(config, account=account, state_directory=state)
             app = App(backend, config, lock=lock, write_lock=write_lock,
-                      site=alias, shared=len(configs) > 1)
+                      site=alias, shared=len(configs) > 1, lock_activity=lock_activity)
             self.listeners[config.port] = (app, InventoryReview(backend, config, state))
 
     async def refresh_status(self):
@@ -388,9 +421,22 @@ class SiteRouter:
             if early:
                 app = retry_site
                 scheduled = retries.pop(app)
-            await asyncio.sleep(max(0, scheduled - monotonic()))
+            scheduled_delay = max(0, scheduled - monotonic())
+            await asyncio.sleep(scheduled_delay)
             now = monotonic()
+            operation = "quick_retry" if early else ("recovery_probe" if failures[app] else "scheduled")
+            poll_id = next(poll_ids)
+            LOG.info("poll_due site=%s operation=%s poll_id=%s scheduled_delay_ms=%d start_delay_ms=%d "
+                     "observation_age_s=%s", app.site, operation, poll_id,
+                     scheduled_delay * 1000, max(0, now - scheduled) * 1000,
+                     {feed: round(time() - stamp, 1) for feed, stamp in app._last_observed.items()})
+
+            def deferred(reason):
+                LOG.info("poll_deferred site=%s operation=%s poll_id=%s reason=%s",
+                         app.site, operation, poll_id, reason)
+
             if now < account.backoff_until:
+                deferred("account_backoff")
                 retries.clear()
                 for site in apps:
                     due[site] = max(due[site], account.backoff_until + phases[site])
@@ -399,12 +445,14 @@ class SiteRouter:
             if early:
                 slot = min(due.values()) - now
                 if slot < 3:
+                    deferred("peer_slot")
                     app.poll_counts["deferred_site"] += 1
                     if min(due.values()) < due[app]:
                         retries[app] = min(due.values()) + 1
                     continue
                 budget = min(SNAPSHOT_RETRY_BUDGET, slot - 1)
                 if account.last_refresh is None or now + budget >= account.last_refresh + SESSION_REFRESH_INTERVAL:
+                    deferred("session_refresh")
                     app.poll_counts["deferred_session"] += 1
                     continue
             else:
@@ -415,16 +463,19 @@ class SiteRouter:
                     healthy_slots = (ts for peer, ts in due.items() if not failures[peer])
                     peer_due = min(healthy_slots, default=float("inf"))
                     if peer_due - now < 3:
+                        deferred("peer_slot")
                         due[app] = max(now, peer_due) + 1
                         app.poll_counts["deferred_site"] += 1
                         continue
                     budget = min(SNAPSHOT_RETRY_BUDGET, peer_due - now - 1)
             action = partial(app.poll_snapshot, budget=budget) if budget is not None else app.poll_snapshot
             try:
-                error_code = await app.single_flight(action)
+                with provider_activity(operation, poll_id=poll_id):
+                    error_code = await app.single_flight(action)
             except CommandError as error:
                 if error.code != "busy":
                     raise
+                deferred("account_busy")
                 app.poll_counts["deferred_busy"] += 1
                 if early:
                     if now + 2 < due[app]:
@@ -456,11 +507,16 @@ class SiteRouter:
         apps = [app for app, _ in self.listeners.values()]
         session = apps[0].backend.session
         previous = {app: Counter() for app in apps}
-        previous_calls = 0
+        previous_calls = Counter()
         while True:
             await asyncio.sleep(3600)
-            calls = session.http_attempts
-            LOG.info("poll hour account_http_attempts=%d", calls - previous_calls)
+            calls = session.http_attempts_by_operation()
+            delta_calls = calls - previous_calls
+            LOG.info("poll hour account_http_attempts=%d scheduled=%d quick_retry=%d recovery_probe=%d "
+                     "telemetry=%d session=%d command=%d interactive_read=%d other=%d",
+                     sum(delta_calls.values()), *(delta_calls[name] for name in
+                     ("scheduled", "quick_retry", "recovery_probe", "telemetry", "session",
+                      "command", "interactive_read", "other")))
             previous_calls = calls
             for app in apps:
                 totals = app.poll_counts.copy()
@@ -475,7 +531,8 @@ class SiteRouter:
                 feed = app.backend.telemetry
                 if app.config.telemetry and monotonic() >= feed.next_poll:
                     try:
-                        await app.single_flight(partial(feed.refresh, app.backend.account))
+                        with provider_activity("telemetry"):
+                            await app.single_flight(partial(feed.refresh, app.backend.account))
                     except CommandError as error:
                         if error.code != "busy":
                             raise

@@ -3,15 +3,20 @@
 import json
 import logging
 import re
+from collections import Counter
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from time import monotonic
+from threading import Lock
+from time import monotonic, perf_counter
+from urllib.parse import urlsplit
 
 import requests
 from urllib3.exceptions import HTTPError, ReadTimeoutError
 from urllib3.util import Timeout
 from verisure import LoginError, Session
 from verisure.session import _response_signals_rate_limit
+
+from .diagnostics import activity
 
 # The SDK logs raw cloud replies from child loggers such as verisure.session.
 # Stop that whole namespace before it reaches the root handlers.
@@ -20,6 +25,7 @@ _sdk_logger.addHandler(logging.NullHandler())
 _sdk_logger.propagate = False
 
 SNAPSHOT_BUDGET = 25
+LOG = logging.getLogger("shim")
 SNAPSHOT_READ_TIMEOUT = 15
 MAX_REPLY = 256 * 1024
 QUERY_BUDGET = 10
@@ -117,18 +123,47 @@ def field_from(parent, key):
     return value
 
 
+def log_read_result(origin, started, outcome):
+    site, operation, poll_id = activity.get()
+    LOG.info("provider_read site=%s operation=%s poll_id=%s origin=%s outcome=%s elapsed_ms=%d attempts=1",
+             site, operation, poll_id, urlsplit(origin).hostname, outcome,
+             (perf_counter() - started) * 1000)
+
+
 class CloudSession(Session):
     """Pin mutations to a single attempt using the active vsure session."""
 
-    http_attempts = 0
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._http_counts = Counter()
+        self._http_lock = Lock()
+
+    @property
+    def http_attempts(self):
+        return sum(self.http_attempts_by_operation().values())
+
+    def http_attempts_by_operation(self):
+        with self._http_lock:
+            return self._http_counts.copy()
 
     def _send(self, method, url, **kwargs):
-        self.http_attempts += 1
-        # The vsure cookie jar remains the sole session state used across requests.
-        with requests.Session() as transport:
-            transport.trust_env = False
-            kwargs["allow_redirects"] = False
-            return transport.request(method, url, **kwargs)
+        site, operation, poll_id = activity.get()
+        with self._http_lock:
+            self._http_counts[operation] += 1
+        started = perf_counter()
+        outcome = "transport_error"
+        try:
+            # The vsure cookie jar remains the sole session state used across requests.
+            with requests.Session() as transport:
+                transport.trust_env = False
+                kwargs["allow_redirects"] = False
+                response = transport.request(method, url, **kwargs)
+                outcome = response.status_code
+                return response
+        finally:
+            LOG.info("provider_http site=%s operation=%s poll_id=%s origin=%s outcome=%s elapsed_ms=%d attempts=1",
+                     site, operation, poll_id, urlsplit(url).hostname, outcome,
+                     (perf_counter() - started) * 1000)
 
     def _wrap_request(self, function):
         # Use the same TLS policy for enrollment, reads and session refresh.
@@ -169,6 +204,7 @@ class CloudSession(Session):
                 # Leave time for the alternate origin when the primary stalls.
                 remaining = min(remaining, budget - min(5, budget / 2))
             attempt_deadline = started + remaining
+            diagnostic_start = perf_counter()
             try:
                 with self._send(
                     "POST", origin + "/graphql", headers=REQUEST_HEADERS,
@@ -188,8 +224,7 @@ class CloudSession(Session):
                         if response.status_code in (401, 403):
                             raise CommandError(503, "verisure_authentication_failed")
                         if response.status_code >= 500:
-                            failure = CommandError(502, "verisure_http_5xx", stage="batch_http")
-                            continue
+                            raise CommandError(502, "verisure_http_5xx", stage="batch_http")
                         raise CommandError(502, "verisure_http_error")
                     try:
                         reply = json.loads(body)
@@ -197,25 +232,34 @@ class CloudSession(Session):
                         raise CommandError(502, "verisure_response_invalid") from None
             except requests.ConnectTimeout:
                 failure = CommandError(502, "verisure_transport_error", stage="batch_connect_timeout")
+                log_read_result(origin, diagnostic_start, failure.stage)
                 continue
             except (requests.Timeout, TimeoutError, ReadTimeoutError):
                 failure = CommandError(502, "verisure_read_timeout", stage="batch_read_timeout")
+                log_read_result(origin, diagnostic_start, failure.stage)
                 continue
             except (requests.RequestException, HTTPError, OSError):
                 failure = CommandError(502, "verisure_transport_error", stage="batch_transport")
+                log_read_result(origin, diagnostic_start, failure.stage)
                 continue
             except CommandError as error:
-                if error.code == "verisure_read_timeout":
+                log_read_result(origin, diagnostic_start, error.stage or error.code)
+                if error.code in ("verisure_read_timeout", "verisure_http_5xx"):
                     failure = error
                     continue
                 raise
             if isinstance(reply, dict) and len(operations) == 1:
                 reply = [reply]
             if not isinstance(reply, list) or len(reply) != len(operations):
+                log_read_result(origin, diagnostic_start, "verisure_response_invalid")
                 raise CommandError(502, "verisure_response_invalid")
             if all(read_error(item) == "verisure_unavailable" for item in reply):
                 failure = CommandError(502, "verisure_unavailable", stage="batch_provider_sys_00004")
+                log_read_result(origin, diagnostic_start, failure.stage)
                 continue
+            outcome = "reply_with_errors" if any(isinstance(item, dict) and item.get("errors")
+                                                 for item in reply) else "ok"
+            log_read_result(origin, diagnostic_start, outcome)
             self._base_urls.remove(origin)
             self._base_urls.insert(0, origin)
             return reply, delay
