@@ -64,7 +64,7 @@ jobs:
           cp "$build_dir/bootloader/bootloader.bin" "$release/bootloader/"
           cp "$build_dir/partition_table/partition-table.bin" "$release/partition_table/"
           cp "$source_dir"/{panelctl.py,provision.py,config.example.json,VSURE-LICENSE.txt} "$release/"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: verisure-shim-olimex-p4-${{ matrix.revision }}
           path: ${{ runner.temp }}/olimex-p4
